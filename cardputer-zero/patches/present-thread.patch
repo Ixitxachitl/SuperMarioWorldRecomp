@@ -1,25 +1,48 @@
 diff --git a/runner/src/desktop/config.c b/runner/src/desktop/config.c
-index 477aaf0..41b3478 100644
+index 477aaf0..4bf7136 100644
 --- a/runner/src/desktop/config.c
 +++ b/runner/src/desktop/config.c
-@@ -1155,6 +1155,7 @@ void WriteConfigFile(const char *filename) {
+@@ -744,6 +744,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
+       return SnesHdParseScale(value, &g_config.mode7.scale);
+     } else if (StringEqualsNoCase(key, "IgnoreAspectRatio")) {
+       return ParseBool(value, &g_config.ignore_aspect_ratio);
++    } else if (StringEqualsNoCase(key, "WideView")) {
++      return ParseBool(value, &g_config.wide_view);
+     } else if (StringEqualsNoCase(key, "DisplayAspect")) {
+       return SnesDisplayAspect_Parse(value, &g_config.display_aspect);
+     } else if (StringEqualsNoCase(key, "Fullscreen")) {
+@@ -1155,6 +1157,8 @@ void WriteConfigFile(const char *filename) {
      { "Graphics", "Fullscreen" },
      { "Graphics", "DisplayAspect" },
      { "Graphics", "OutputMethod" },
 +    { "Graphics", "IgnoreAspectRatio" },
++    { "Graphics", "WideView" },
      { "Graphics", "LinearFiltering" },
      { "Graphics", "IntegerScaling" },
      { "Graphics", "Shader" },
-@@ -1229,6 +1230,7 @@ void WriteConfigFile(const char *filename) {
+@@ -1229,6 +1233,8 @@ void WriteConfigFile(const char *filename) {
    CfgSet(kvs, N, "Graphics", "OutputMethod", "%s",
           g_config.output_method == kOutputMethod_OpenGL ? "OpenGL" :
           g_config.output_method == kOutputMethod_SDLSoftware ? "SDL-Software" : "SDL");
 +  CfgSet(kvs, N, "Graphics", "IgnoreAspectRatio", "%d", g_config.ignore_aspect_ratio ? 1 : 0);
++  CfgSet(kvs, N, "Graphics", "WideView", "%d", g_config.wide_view ? 1 : 0);
    CfgSet(kvs, N, "Graphics", "LinearFiltering", "%d", g_config.linear_filtering ? 1 : 0);
    CfgSet(kvs, N, "Graphics", "IntegerScaling", "%d", g_config.integer_scaling ? 1 : 0);
    CfgSet(kvs, N, "Graphics", "Shader", "%s", g_config.shader ? g_config.shader : "");
+diff --git a/runner/src/desktop/config.h b/runner/src/desktop/config.h
+index a5bd6c5..5b4b8f3 100644
+--- a/runner/src/desktop/config.h
++++ b/runner/src/desktop/config.h
+@@ -95,6 +95,7 @@ typedef struct Config {
+   int window_height;
+   bool new_renderer;   /* the build's PPU renderer (host_main.c); not a setting */
+   bool ignore_aspect_ratio;
++  bool wide_view; /* handheld: the title draws a wider view of the level */
+   uint8 display_aspect;
+   uint8 fullscreen;
+   uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..4044837 100644
+index 1c3b3fa..23de609 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -3419,21 +3419,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
@@ -70,7 +93,7 @@ index 1c3b3fa..4044837 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3687,315 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3687,317 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -312,7 +335,7 @@ index 1c3b3fa..4044837 100644
 +  picture->width = g_presenter.last_width = width;
 +  picture->height = g_presenter.last_height = height;
 +  picture->target = g_sdl_present_rect;
-+  if (g_config.ignore_aspect_ratio) {
++  if (g_config.ignore_aspect_ratio || g_config.wide_view) {
 +    picture->target.x = picture->target.y = 0;
 +    picture->target.w = output_width;
 +    picture->target.h = output_height;
@@ -340,8 +363,8 @@ index 1c3b3fa..4044837 100644
 +  &PresentThread_EndDraw,
 +};
 +
-+/* There is no window to close: hold Escape for a second to quit. V switches
-+ * between the original shape and filling the screen. */
++/* There is no window to close: hold Escape for a second to quit. V goes from
++ * the original shape to filling the screen to a wider view of the level. */
 +static Uint32 g_escape_since;
 +static bool g_escape_down;
 +static void HandheldEvent(const SDL_Event *event) {
@@ -351,7 +374,9 @@ index 1c3b3fa..4044837 100644
 +    if (down && !g_escape_down) g_escape_since = SDL_GetTicks();
 +    g_escape_down = down;
 +  } else if (event->key.keysym.sym == SDLK_v && down && !event->key.repeat) {
-+    g_config.ignore_aspect_ratio = !g_config.ignore_aspect_ratio;
++    bool filled = g_config.ignore_aspect_ratio && !g_config.wide_view;
++    g_config.ignore_aspect_ratio = !filled && !g_config.wide_view;
++    g_config.wide_view = filled;
 +    g_config_dirty = true;
 +  }
 +}
@@ -386,7 +411,7 @@ index 1c3b3fa..4044837 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4004,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4006,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -394,7 +419,7 @@ index 1c3b3fa..4044837 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5881,6 +6195,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5881,6 +6197,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -404,7 +429,7 @@ index 1c3b3fa..4044837 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6245,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6247,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }

@@ -33,6 +33,10 @@ typedef struct SmwRasterStats {
   unsigned vram_images;
 } SmwRasterStats;
 SmwRasterStats SmwRendererGetRasterStats(void);
+/* True when SmwRendererDraw will not read this line's native pixels. */
+bool SmwRendererOwnsLine(const Ppu *ppu);
+/* false: draw pixel by pixel, the reference the fast rows are tested against. */
+void SmwRendererSetFastRows(bool fast);
 void SmwRendererDraw(uint8_t *pixels, size_t pitch, const uint8_t *stock);
 /* Call once per captured picture; SetPhase then places a draw between the last two. */
 void SmwRendererCompleteFrame(void);

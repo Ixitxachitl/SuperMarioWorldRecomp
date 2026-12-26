@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cpu_state.h"
 #include "snes/interp_bridge.h"
@@ -8,6 +9,9 @@
 #include "snes/saveload.h"
 #include "smw_renderer.h"
 #include "common_rtl.h"
+#ifndef SMW_RENDER_PARALLEL
+#define SMW_RENDER_PARALLEL 0
+#endif
 uint8_t g_ram[0x20000];
 static uint8_t rom[0x80000];
 const uint8_t *g_rom=rom;
@@ -614,6 +618,7 @@ static void check_scene(double alpha,int camera,int sprite_x,int sprite_y) {
   }
 }
 static void check_stock(double alpha) {
+  if(SMW_RENDER_PARALLEL) return; /* it never shows the native picture of a level */
   SmwRendererSetPhase(alpha);SmwRendererDraw(surface,256*4,native);
   assert(!memcmp(surface,native,sizeof(native)));
 }
@@ -801,4 +806,74 @@ static void mosaic(void) {
   assert(pixel[3*342+offset]==pixel[offset] && pixel[4*342+offset]==pixel[7*342+offset]);
   test_ppu.mosaic=0;SmwRendererResetScene();
 }
-int main(void) { geometry();level_edges();mosaic();spawn();shooter_continuation();spawn_lifecycle();ghost_house_capacity();objects();sprite_parts();parked_tiles();completed_draws();transitions();map16();pipe_variants();hud();parallax();camera_timing();between_frames();raster_storage();puts("geometry, level edges, mosaic grid, shooter continuation, spawn lifecycle/save state and ghost-house capacity, signed OAM/sprite parts, parked tiles, independent sprite draws, transitions, Map16/pipe variants, anchored HUD, parallax, presentation camera timing, in-between pictures and immutable VRAM raster storage: passed");return 0; }
+static uint32_t next_random(void) {
+  static uint32_t state=0x5eed1234;
+  state^=state<<13;state^=state>>17;state^=state<<5;
+  return state;
+}
+static uint8_t reference_surface[sizeof(surface)];
+/* The row renderer must match the pixel-by-pixel one on any PPU state. */
+static void fast_rows(void) {
+  static const int widths[]={256,320,362,398,600};
+  uint64_t hash=14695981039346656037ull;
+  for(unsigned scene=0;scene<400;++scene) {
+    memset(g_ram,0,sizeof(g_ram));memset(&test_ppu,0,sizeof(test_ppu));SmwRendererResetScene();
+    g_smw_video=(SmwVideoSettings){true,true,0};
+    int width=widths[scene%5];
+    g_smw_viewport=(SmwViewport){width,(width-256)/2,16.0/9};
+    for(unsigned i=0;i<sizeof(rom);i+=4) { uint32_t v=next_random();memcpy(rom+i,&v,4); }
+    for(unsigned a=0xc800;a<0x10000;++a) { g_ram[a]=next_random();g_ram[0x10000+a]=next_random()&1; }
+    for(unsigned a=0xfbe;a<0x13be;a+=2) word(a,0x8000+next_random()%0x7000);
+    for(unsigned mode=0;mode<32;++mode) for(int layer=0;layer<2;++layer) {
+      unsigned at=(layer?0x3de8:0x3da8)+mode*2;
+      rom[at]=0;rom[at+1]=0xc0;
+    }
+    for(unsigned screen=0;screen<32;++screen) {
+      unsigned low=0xc800+(screen%30)*0x1b0;
+      rom[0x4000+screen*3]=low;rom[0x4001+screen*3]=low>>8;
+    }
+    g_ram[0x100]=20;g_ram[0x5e]=4+next_random()%16;g_ram[0x1925]=next_random()%16;
+    g_ram[0x1931]=next_random()%16;g_ram[0x5b]=next_random()%8?0:next_random()&3;
+    g_ram[0x1426]=next_random()%8==0;g_ram[0x1413]=next_random()%4;
+    word(0x1a,next_random()%2048);word(0x1c,next_random()%256);
+    word(0x1e,next_random()%2048);word(0x20,next_random()%256);
+    for(unsigned i=0;i<0x8000;++i) test_ppu.vram[i]=next_random()%3?next_random():0;
+    for(unsigned i=0;i<256;++i) test_ppu.cgram[i]=next_random()&0x7fff;
+    for(unsigned i=0;i<256;++i) test_ppu.oam[i]=next_random();
+    for(unsigned i=0;i<32;++i) test_ppu.highOam[i]=next_random();
+    memcpy(g_ram+0x200,test_ppu.oam,512);
+    bool plain=scene%2==0;
+    SmwRendererLatchFrame();SmwRendererBeginFrame();
+    for(int y=1;y<=224;++y) {
+      if(y==1 || next_random()%16==0) {
+        test_ppu.inidisp=next_random()%16?15:next_random()&0x8f;
+        test_ppu.bgmode=1|(next_random()&8)|(!plain && next_random()%8==0?next_random()&0x70:0);
+        test_ppu.mosaic=!plain && next_random()%4==0?next_random():0;
+        test_ppu.obsel=next_random();test_ppu.bgTileAdr=next_random();
+        for(int layer=0;layer<3;++layer) {
+          test_ppu.bgXsc[layer]=next_random();
+          test_ppu.hScroll[layer]=layer<2 && next_random()%4?(unsigned)(g_ram[0x1a+layer*4]|(g_ram[0x1b+layer*4]&3)<<8):next_random()&1023;
+          test_ppu.vScroll[layer]=next_random()&1023;
+        }
+        test_ppu.screenEnabled[0]=next_random()&23;test_ppu.screenEnabled[1]=next_random()&23;
+        test_ppu.cgadsub=next_random();test_ppu.fixedColor=next_random()&0x7fff;
+        test_ppu.cgwsel=plain && next_random()%4?next_random()&2:next_random();
+        test_ppu.screenWindowed[0]=next_random()&23;test_ppu.screenWindowed[1]=next_random()&23;
+        test_ppu.windowsel=plain?0:next_random();test_ppu.wbgobjlog=next_random();
+        test_ppu.window1left=next_random();test_ppu.window1right=next_random();
+        test_ppu.window2left=next_random();test_ppu.window2right=next_random();
+        if(next_random()%4==0) test_ppu.cgram[next_random()&255]=next_random()&0x7fff;
+      }
+      SmwRendererCaptureLine(&test_ppu,y);
+    }
+    const size_t bytes=(size_t)width*224*4;
+    SmwRendererSetFastRows(false);SmwRendererDraw(reference_surface,width*4,native);
+    SmwRendererSetFastRows(true);SmwRendererDraw(surface,width*4,native);
+    if(width!=256 || SMW_RENDER_PARALLEL) assert(SmwRendererIsLevelScene());
+    assert(!memcmp(surface,reference_surface,bytes));
+    if(width!=256) for(size_t i=0;i<bytes;++i) hash=(hash^surface[i])*1099511628211ull;
+  }
+  if(getenv("RENDERER_TEST_HASH")) printf("picture hash %016llx\n",(unsigned long long)hash);
+  memset(rom,0,sizeof(rom));memset(&test_ppu,0,sizeof(test_ppu));SmwRendererResetScene();
+}
+int main(void) { geometry();level_edges();mosaic();spawn();shooter_continuation();spawn_lifecycle();ghost_house_capacity();objects();sprite_parts();parked_tiles();completed_draws();transitions();map16();pipe_variants();hud();parallax();camera_timing();between_frames();raster_storage();fast_rows();puts("geometry, level edges, mosaic grid, shooter continuation, spawn lifecycle/save state and ghost-house capacity, signed OAM/sprite parts, parked tiles, independent sprite draws, transitions, Map16/pipe variants, anchored HUD, parallax, presentation camera timing, in-between pictures, immutable VRAM raster storage and fast rows: passed");return 0; }

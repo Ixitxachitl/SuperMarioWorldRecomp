@@ -29,8 +29,8 @@ use_panel() {
     echo "Screen: no 320x170 panel found; SDL picks one"
 }
 
-# configure FULLSCREEN [VIEW]: VIEW 0 keeps the shape, 1 fills the screen,
-# and none leaves it as the player last had it. The game rewrites config.ini,
+# configure FULLSCREEN [VIEW]: VIEW is original, filled or wide, and none leaves
+# it as the player last had it. The game rewrites config.ini,
 # so this runs every time. Rewind is off because it saves a snapshot every few
 # frames.
 configure() {
@@ -46,19 +46,22 @@ function rewind() { print "[Rewind]"; print "Enabled = 0" }
         print "OutputMethod = SDL-Software"
         print "Renderer = software"
         print "VSync = 0"
-        if (view != "") print "IgnoreAspectRatio = " view
+        if (view != "") {
+            print "IgnoreAspectRatio = " (view == "filled")
+            print "WideView = " (view == "wide")
+        }
     }
     next
 }
 section == "[Graphics]" && /^(WindowSize|Fullscreen|OutputMethod|Renderer|VSync) *=/ { next }
-section == "[Graphics]" && view != "" && /^IgnoreAspectRatio *=/ { next }
+section == "[Graphics]" && view != "" && /^(IgnoreAspectRatio|WideView) *=/ { next }
 section == "[Rewind]" && /^Enabled *=/ { next }
 { print }
 END { if (!seen) { print ""; rewind() } }' config.ini >config.new && mv config.new config.ini
 }
 
-# widescreen true|false
-widescreen() {
+# The V key picks the view here, so the widescreen mod stays off.
+mods_off() {
     cat >mods/preloaded/state.toml <<EOF
 format_version = 1
 
@@ -69,6 +72,6 @@ version = "1.0.0"
 [[feature]]
 package_id = "super-mario-world.enhancement.widescreen"
 id = "widescreen"
-enabled = $1
+enabled = false
 EOF
 }

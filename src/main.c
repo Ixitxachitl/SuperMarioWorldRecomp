@@ -108,6 +108,10 @@ static void stop(void) {
   if(SmwCoopEnabled()) SmwCoopStorageShutdown(SmwCoopStorageSelected());
 }
 static void prepare(int dw,int dh,int *w,int *h) {
+#if SNESRECOMP_PRESENT_THREAD
+  /* One renderer for both shapes; the V key, not the mod, picks the view. */
+  g_smw_video=(SmwVideoSettings){true,true,g_config.wide_view?0:4.0/3};
+#endif
   g_smw_viewport=SmwCalculateViewport(&g_smw_video,dw,dh,
       SnesDisplayAspect_Clamp(g_config.display_aspect));
   SmwReplayViewport(&g_smw_viewport);
@@ -124,6 +128,9 @@ static double presentation(double display_refresh) {
   static double refresh;
   if(display_refresh>0) refresh=display_refresh;
   const char *rate=getenv("SMW_HIGH_REFRESH"), *diagnostics=getenv("SMW_RENDER_DIAGNOSTICS");
+#if SNESRECOMP_PRESENT_THREAD
+  return 0; /* the panel is slower than the game */
+#endif
   /* Diagnostics compare every picture with the game's own. */
   if(!g_smw_video.enabled || snes_foreign_active() || (rate && !strcmp(rate,"0")) ||
      (diagnostics && *diagnostics)) return 0;

@@ -16,7 +16,7 @@ fi
 . ./settings.sh 2>>run.log
 use_panel >>run.log 2>&1
 configure 1 2>>run.log
-widescreen false 2>>run.log
+mods_off 2>>run.log
 # The game keeps a log of every run; keep the last few.
 ls -t logs/session-*.log 2>/dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
 

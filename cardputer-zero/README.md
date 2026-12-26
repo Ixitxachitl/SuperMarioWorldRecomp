@@ -16,9 +16,11 @@ list in `mods/`: widescreen and co-op, both off.
   it shows roughly 47 of them a second; the game does not wait for it.
 - The longest pauses are loading. A real SNES stops for 0.8 to 1 second there;
   this takes 0.5 to 1.6 seconds.
-- Only tried under QEMU so far: the filled view, the key layout, saving during
-  play and the launcher entry.
-- **Not done:** `.deb` packaging, and real widescreen at full speed.
+- The launcher entry and a USB SNES controller work on the device.
+- Levels are drawn on the spare cores, in the original shape or wider. Those
+  timings are older than this. Only tried under QEMU so far: that renderer, the
+  wider view and saving during play.
+- **Not done:** `.deb` packaging.
 
 ## Setup
 
@@ -49,7 +51,7 @@ Unpacking a newer one over it keeps saves, settings and keys.
 
 - `./play.sh` starts the game.
 - `./install-launcher.sh` adds it to the stock launcher; `remove` undoes that.
-- `./run-test.sh screen` times 3000 frames; add `wide` for real widescreen.
+- `./run-test.sh screen` times 3000 frames; add `wide` for the wider view.
 
 | Key | Action |
 | --- | --- |
@@ -60,10 +62,13 @@ Unpacking a newer one over it keeps saves, settings and keys.
 | `I` | X |
 | `Q` / `E` | L / R |
 | `Enter` / `Space` | Start / Select |
-| `V` | Fill the screen, or keep the original shape |
+| `V` | Next view: filled, wider level view, original shape |
 | `Esc` held for 1 second | Quit |
 
 The keys, apart from `V` and `Esc`, are in `keybinds.ini`.
+
+A USB controller works without setup. The wider view shows more of a level
+instead of stretching it; the title screen and maps stay in their own shape.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.

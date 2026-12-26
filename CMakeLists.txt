@@ -56,12 +56,18 @@ if(SNESRECOMP_SELECTED_EXECUTABLE STREQUAL "SuperMarioWorldCardputerZero")
     set(SMW_TARGET SuperMarioWorldCardputerZero)
     # The panel accepts a picture more slowly than the game draws one.
     add_compile_definitions(SNESRECOMP_PRESENT_THREAD=1)
+    # Its spare cores draw the levels, which also pays for the wide view.
+    list(APPEND SMW_DEFINITIONS SMW_RENDER_PARALLEL=1)
     set(SMW_METADATA "${CMAKE_CURRENT_SOURCE_DIR}/title-cardputer-zero.json")
 endif()
 snesrecomp_add_game(${SMW_TARGET} TIER2 METADATA "${SMW_METADATA}"
     SOURCES ${SMW_TITLE_SOURCES} ${SMW_OVERRIDE_SOURCES}
     DEFINITIONS ${SMW_DEFINITIONS}
     IDENTITY_SOURCES src/main.c src/smw_replay.c)
+if(SMW_TARGET STREQUAL "SuperMarioWorldCardputerZero")
+    include(snesrecomp/runner/render_workers.cmake)
+    snesrecomp_target_render_workers(${SMW_TARGET})
+endif()
 if(SMW_TARGET STREQUAL "SuperMarioWorldCoopSNESRecomp")
     snesrecomp_target_content_packs(${SMW_TARGET})
 endif()

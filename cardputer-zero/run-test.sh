@@ -7,23 +7,26 @@
 cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
+cp config.ini config.kept
+view=filled
+case " $* " in *" wide "*) view=wide ;; esac
 if [ "${1:-}" = screen ]; then
     use_panel
-    configure 1
+    configure 1 "$view"
 else
     export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
     # The dummy driver's "screen" is a large monitor. A window keeps the
     # panel's own 320x170.
-    configure 0
+    configure 0 "$view"
 fi
-wide=false
-case " $* " in *" wide "*) wide=true ;; esac
-widescreen "$wide"
+mods_off
 
 rm -f timing.csv
 SNESRECOMP_RUN_FRAMES="$frames" SNESRECOMP_FRAME_TIMING="$PWD/timing.csv" \
     ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >run.log 2>&1
 code=$?
+# The test does not change the view the player chose.
+mv config.kept config.ini
 if [ ! -s timing.csv ]; then
     echo "The game stopped with code $code and no timings. Last messages:"
     grep -v '^{"snesrecomp' run.log | tail -n 25
