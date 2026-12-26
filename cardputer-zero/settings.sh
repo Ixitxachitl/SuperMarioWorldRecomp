@@ -34,7 +34,8 @@ use_panel() {
 
 # configure FULLSCREEN [VIEW]: VIEW is original, filled or wide, and none leaves
 # it as the player last had it. The game rewrites config.ini,
-# so this runs every time. Rewind is off because it saves a snapshot every few
+# so this runs every time. Sound asks for 1024 samples (32 ms) at a time, as
+# half of that leaves gaps when the processor is busy. Rewind is off because it saves a snapshot every few
 # frames.
 configure() {
     awk -v full="$1" -v view="${2:-}" '
@@ -43,6 +44,7 @@ function rewind() { print "[Rewind]"; print "Enabled = 0" }
     section = $0
     if (section == "[Rewind]") { rewind(); seen = 1; next }
     print
+    if (section == "[Sound]") print "AudioSamples = 1024"
     if (section == "[Graphics]") {
         print "WindowSize = 320x170"
         print "Fullscreen = " full
@@ -58,6 +60,7 @@ function rewind() { print "[Rewind]"; print "Enabled = 0" }
 }
 section == "[Graphics]" && /^(WindowSize|Fullscreen|OutputMethod|Renderer|VSync) *=/ { next }
 section == "[Graphics]" && view != "" && /^(IgnoreAspectRatio|WideView) *=/ { next }
+section == "[Sound]" && /^AudioSamples *=/ { next }
 section == "[Rewind]" && /^Enabled *=/ { next }
 { print }
 END { if (!seen) { print ""; rewind() } }' config.ini >config.new && mv config.new config.ini

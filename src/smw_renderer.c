@@ -18,6 +18,15 @@
 #if SMW_RENDER_PARALLEL
 #include "render_workers.h"
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+/* With the caller. The game and its sound keep two cores busy. */
+#ifndef SMW_RENDER_THREADS
+#define SMW_RENDER_THREADS 2
+#endif
 #endif
 #ifdef _MSC_VER
 #define RENDER_LOCAL __declspec(thread)
@@ -94,11 +103,11 @@ static RENDER_LOCAL int view_x;
 static RENDER_LOCAL SmwViewport view={256,0,4.0/3};
 /* One line's scratch, one copy for each thread that draws lines. */
 static RENDER_LOCAL Ppu raster;
-static RENDER_LOCAL uint16_t objects[SMW_RENDER_MAX_WIDTH];
-static RENDER_LOCAL uint16_t object_colors[SMW_RENDER_MAX_WIDTH];
-static RENDER_LOCAL uint64_t object_order[SMW_RENDER_MAX_WIDTH];
-static RENDER_LOCAL uint16_t layer_rows[3][SMW_RENDER_MAX_WIDTH];
-static RENDER_LOCAL uint16_t screen_rows[2][SMW_RENDER_MAX_WIDTH];
+static RENDER_LOCAL uint16_t objects[SMW_RENDER_MAX_WIDTH+8];
+static RENDER_LOCAL uint16_t object_colors[SMW_RENDER_MAX_WIDTH+8];
+static RENDER_LOCAL uint64_t object_order[SMW_RENDER_MAX_WIDTH+8];
+static RENDER_LOCAL uint16_t layer_rows[3][SMW_RENDER_MAX_WIDTH+8];
+static RENDER_LOCAL uint16_t screen_rows[2][SMW_RENDER_MAX_WIDTH+8];
 static bool fast_rows=true;
 static uint32_t native_control[256*224];
 /* Native speeds are signed 4.4 fixed point: 8 pixels per frame at most. */
@@ -305,10 +314,21 @@ void SmwRendererLatchFrame(void) {
   }
   pending_draws.count=0;actors_ran=false;
 }
+/* A pattern byte as eight pixels in memory order, one bit in each byte; the
+ * second table is for flipped tiles. Filled before the first picture. */
+static uint64_t spread[2][256];
+static void fill_spread(void) {
+  for(int value=0;value<256;++value) for(int flip=0;flip<2;++flip) {
+    uint8_t bytes[8];
+    for(int x=0;x<8;++x) bytes[x]=(value>>(flip?x:7-x))&1;
+    memcpy(&spread[flip][value],bytes,sizeof(bytes));
+  }
+}
 /* The slot that took the newest capture, or -1 while the game still has it. */
 static int taken=-1;
 void SmwRendererBeginFrame(void) {
   taken=-1;
+  if (!spread[0][1]) fill_spread();
   captured = 0;
   hardware_raster.tracking=false;
   if (!g_smw_video.enabled) return;
@@ -601,6 +621,13 @@ static uint16_t background(const Ppu *p, const RasterLine *l, unsigned layer, in
   if (layer == 2 && (tile&0x2000) && (p->bgmode&8)) priority = 15;
   return (priority<<12)|(layer<<8)|(((tile>>10)&7)*(1u<<bpp))|pixel;
 }
+static inline void tagged_pixels(uint64_t eight,unsigned tag,uint16_t *out) {
+  uint8_t bytes[8];
+  uint16_t pixels[8];
+  memcpy(bytes,&eight,sizeof(bytes));
+  for(int i=0;i<8;++i) pixels[i]=bytes[i];
+  for(int i=0;i<8;++i) out[i]=(uint16_t)(pixels[i]?pixels[i]|tag:0);
+}
 /* background() for a run of columns that needs none of its special cases:
  * one map and pattern read for each tile instead of each pixel. */
 static void background_span(const Ppu *p,const RasterLine *l,unsigned layer,int x,int y,
@@ -616,20 +643,23 @@ static void background_span(const Ppu *p,const RasterLine *l,unsigned layer,int 
     wx=camx+((p->hScroll[layer]-camx+512)&1023)-512;
     wy=camy+y+((p->vScroll[layer]-camy+512)&1023)-512;
   }
+  const unsigned ty=(unsigned)py>>3, second=sc&1?1024:0;
+  const unsigned map=(sc&0xfc)*256+(ty&31)*32+((sc&2) && (ty&32)?second+1024:0);
+  const uint16_t *vram=l->vram;
   while(count>0) {
     int px=(x+p->hScroll[layer])&1023, cx=px&7, run=8-cx;
     if(run>count) run=count;
     /* Only the native picture's columns are surely in the game's tilemap. */
-    bool outside=x<0 || x>=256;
-    if(x<0 && run>-x) run=-x;
-    else if(!outside && run>256-x) run=256-x;
-    unsigned tx=(unsigned)px>>3, ty=(unsigned)py>>3;
-    unsigned addr=(sc&0xfc)*256+(tx&31)+(ty&31)*32;
-    if((sc&1) && (tx&32)) addr+=1024;
-    if((sc&2) && (ty&32)) addr+=sc&1?2048:1024;
-    uint16_t tile=l->vram[addr&0x7fff];
+    bool outside=false;
+    if(world) {
+      outside=x<0 || x>=256;
+      if(x<0 && run>-x) run=-x;
+      else if(!outside && run>256-x) run=256-x;
+    }
+    const unsigned tx=(unsigned)px>>3;
+    uint16_t tile=vram[(map+(tx&31)+(tx&32?second:0))&0x7fff];
     bool found=true;
-    if(outside && world) {
+    if(outside) {
       found=SmwRendererMapTile(frame_ram,layer,wx+x,wy,&tile);
       if(layer==1 && frame_ram[0x1931]==3) tile|=0x1000;
     }
@@ -637,19 +667,25 @@ static void background_span(const Ppu *p,const RasterLine *l,unsigned layer,int 
     if(found) {
       int cy=tile&0x8000?7-(py&7):py&7;
       unsigned a=base+(tile&1023)*(bpp*4)+cy;
-      plane0=l->vram[a&0x7fff];
-      if(bpp==4) plane1=l->vram[(a+8)&0x7fff];
+      plane0=vram[a&0x7fff];
+      if(bpp==4) plane1=vram[(a+8)&0x7fff];
     }
-    if(!(plane0|plane1)) memset(out,0,run*sizeof(*out));
+    if(!(plane0|plane1)) {
+      if(run==8) memset(out,0,8*sizeof(*out));
+      else for(int i=0;i<run;++i) out[i]=0;
+    }
     else {
       unsigned priority=tile&0x2000?high[layer]:low[layer];
       if(layer==2 && (tile&0x2000) && (p->bgmode&8)) priority=15;
       const unsigned tag=(priority<<12)|(layer<<8)|(((tile>>10)&7)<<bpp);
-      for(int i=0;i<run;++i) {
-        unsigned shift=tile&0x4000?cx+i:7-cx-i;
-        unsigned a=plane0>>shift, b=plane1>>shift;
-        unsigned pixel=(a&1)|((a>>7)&2)|((b&1)<<2)|((b>>5)&8);
-        out[i]=pixel?(uint16_t)(tag|pixel):0;
+      const uint64_t *bits=spread[(tile>>14)&1];
+      const uint64_t eight=bits[plane0&255]|bits[plane0>>8]<<1|
+          bits[plane1&255]<<2|bits[plane1>>8]<<3;
+      if(run==8) tagged_pixels(eight,tag,out);
+      else {
+        uint16_t pixels[8];
+        tagged_pixels(eight,tag,pixels);
+        for(int i=0;i<run;++i) out[i]=pixels[cx+i];
       }
     }
     x+=run;out+=run;count-=run;
@@ -716,7 +752,35 @@ static void sprite_piece(const Ppu *p,const RasterLine *l,int y,unsigned slot,
     }
   }
 }
-static void sprites(const Ppu *p, const RasterLine *l, int y, bool between) {
+/* The OAM slots, last drawn first, that can touch lines `begin` to `end`. */
+typedef struct SlotList { uint8_t slots[128]; int count; } SlotList;
+static void list_slots(int begin,int end,bool between,SlotList *list) {
+  const RasterLine *l=&lines[begin];
+  Ppu regs;
+  memcpy(&regs,l->regs,sizeof(l->regs));
+  /* All lines must agree on the sprites, their sizes and their order. */
+  bool same=!between;
+  const unsigned first=first_object(&regs);
+  for(int y=begin+1;y<end && same;++y) {
+    Ppu other;
+    memcpy(&other,lines[y].regs,sizeof(lines[y].regs));
+    same=other.obsel==regs.obsel && first_object(&other)==first &&
+        !memcmp(lines[y].oam,l->oam,sizeof(l->oam)) &&
+        !memcmp(lines[y].high,l->high,sizeof(l->high));
+  }
+  if(!same) { list->count=-1;return; }
+  list->count=0;
+  for(int rank=127;rank>=0;--rank) {
+    const unsigned slot=(first+rank)&127;
+    if(draw_start[slot]==draw_start[slot+1]) {
+      const int size=sprite_sizes[regs.obsel>>5][(l->high[slot/4]>>((slot%4)*2+1))&1];
+      if((int)((begin-(l->oam[slot*2]>>8))&255)>=size &&
+         (int)(((l->oam[slot*2]>>8)-begin)&255)>=end-begin) continue;
+    }
+    list->slots[list->count++]=(uint8_t)slot;
+  }
+}
+static void sprites(const Ppu *p, const RasterLine *l, int y, bool between,const SlotList *list) {
   static const int still[2];
   memset(objects,0,view.width*sizeof(*objects));
   if(g_ppu->extraObjectCount) {
@@ -724,20 +788,25 @@ static void sprites(const Ppu *p, const RasterLine *l, int y, bool between) {
     memset(object_order,0xff,view.width*sizeof(*object_order));
   }
   const unsigned first=first_object(p);
-  for (int rank=127;rank>=0;--rank) {
-    unsigned slot=(first+rank)&127;
+  const int slots=list->count<0?128:list->count;
+  for (int i=0;i<slots;++i) {
+    unsigned slot=list->count<0?(first+127-i)&127:list->slots[i];
     unsigned pos=l->oam[slot*2],attr=l->oam[slot*2+1];
     unsigned hi=(l->high[slot/4]>>((slot%4)*2))&3;
     bool captured_native=false;
     for (size_t i=draw_start[slot];i<draw_start[slot+1];++i) {
       const SpriteDraw *draw=&latched_draws.items[i];
       const int *lag=between?draw->behind:still;
+      const bool same=draw->image.position==pos && draw->image.attr==attr && draw->high==hi;
+      if (same) captured_native=true;
+      if (!between && (int)((y-(draw->image.position>>8))&255)>=
+          sprite_sizes[p->obsel>>5][(draw->high>>1)&1]) continue;
       sprite_piece(p,l,y,slot,draw->image.position,draw->image.attr,draw->high,
                    draw->image.x-lag[0],lag[1]);
-      if (draw->image.position==pos && draw->image.attr==attr && draw->high==hi)
-        captured_native=true;
     }
     if (captured_native) continue;
+    /* Most sprites are on other lines. */
+    if (!between && (int)((y-(pos>>8))&255)>=sprite_sizes[p->obsel>>5][(hi>>1)&1]) continue;
     int x=(pos&255)-((hi&1)<<8);
     const OamOwner *owner=&latched[slot];
     if (owner->valid && owner->position==pos && owner->attr==attr) x=owner->x;
@@ -777,56 +846,127 @@ static uint32_t compose(const Ppu *p, const RasterLine *l, const uint8_t *bright
   }
   return colour(p,l->palette,brightness,screens[0],screens[1],window(p,5,x),x+view_x);
 }
-/* A window that covers nothing on this line needs no test for each pixel. */
-static bool window_used(const Ppu *p,int layer) { return ((p->windowsel>>(layer*4))&10)!=0; }
-static void screen_row(const Ppu *p,int sub,int width,uint16_t *out) {
+/* The frontmost pixel of the enabled layers for the columns from `first`. */
+static void screen_row(unsigned enabled,int first,int end,uint16_t *out) {
   /* Whole groups of eight, which compilers turn into vector instructions. The
    * rows are longer than any view, so the spare columns do no harm. */
-  const int groups=(width+7)/8;
-  for(int x=0;x<groups*8;++x) out[x]=0x500;
+  const int count=(end-first+7)/8*8;
+  out+=first;
+  for(int x=0;x<count;++x) out[x]=0x500;
   for(int layer=0;layer<5;++layer) {
-    if(layer==3 || !(p->screenEnabled[sub]&(1u<<layer))) continue;
-    const uint16_t *row=layer==4?objects:layer_rows[layer];
-    for(int x=0;x<groups*8;++x) out[x]=row[x]>out[x]?row[x]:out[x];
+    if(layer==3 || !(enabled&(1u<<layer))) continue;
+    const uint16_t *row=(layer==4?objects:layer_rows[layer])+first;
+    for(int x=0;x<count;++x) out[x]=row[x]>out[x]?row[x]:out[x];
+  }
+}
+/* The components of a colour ten bits apart, so one addition does all three. */
+#define APART 0x01f07c1fu
+#define CARRY 0x02008020u
+static uint32_t apart(unsigned c) { return (c&31)|(c&0x3e0)<<5|(uint32_t)(c&0x7c00)<<10; }
+typedef struct BlendTable {
+  uint16_t palette[256];
+  uint32_t rgb[256];          /* finished colours */
+  uint32_t parts[256];        /* apart(palette) */
+  uint32_t behind[256];       /* the backdrop with a sub-screen pixel */
+  uint32_t red[32], green[32], blue[32];
+  int light, behind_rules;
+} BlendTable;
+static uint32_t blend(const BlendTable *t,uint32_t a,uint32_t b,bool subtract,bool half) {
+  uint32_t c;
+  if(subtract) {
+    c=(a|CARRY)-b;
+    uint32_t positive=c&CARRY;
+    c&=positive-(positive>>5);
+    if(half) c=c>>1&0x00f03c0fu;
+  } else {
+    c=a+b;
+    if(half) c=c>>1&APART;
+    else { uint32_t over=c&CARRY;c=(c|(over-(over>>5)))&APART; }
+  }
+  return t->red[c&31]|t->green[c>>10&31]|t->blue[c>>20&31];
+}
+/* A run of columns that no window edge crosses: the rules are the same for all. */
+static void compose_run(const Ppu *p,BlendTable *t,unsigned main_layers,unsigned sub_layers,
+                        bool inside,int first,int end,uint32_t *dst) {
+  const bool clipped=window_condition(p->cgwsel>>6,inside);
+  const unsigned math=window_condition((p->cgwsel>>4)&3,inside)?0:p->cgadsub&63;
+  const bool add_sub=math && (p->cgwsel&2);
+  const bool subtract=(p->cgadsub&128)!=0, half=(p->cgadsub&64) && !clipped;
+  screen_row(main_layers,first,end,screen_rows[0]);
+  if(add_sub) screen_row(sub_layers,first,end,screen_rows[1]);
+  if(!math) {
+    if(clipped) memset(dst+first,0,(end-first)*sizeof(*dst));
+    else for(int x=first;x<end;++x) dst[x]=t->rgb[screen_rows[0][x]&255];
+    return;
+  }
+  const uint32_t fixed=apart(p->fixedColor);
+  const bool behind=(math&0x20)!=0;
+  if(behind) {
+    /* Most of a level's sky: the backdrop with the scenery added to it. */
+    const uint32_t backdrop=clipped?0:t->parts[0];
+    const int rules=1|subtract<<1|half<<2|clipped<<3;
+    if(add_sub && t->behind_rules!=rules) {
+      t->behind_rules=rules;
+      for(int i=0;i<256;++i) t->behind[i]=blend(t,backdrop,t->parts[i],subtract,half);
+    }
+    t->behind[0]=blend(t,backdrop,fixed,subtract,half && !add_sub);
+  }
+  for(int x=first;x<end;++x) {
+    const unsigned main=screen_rows[0][x], sub=add_sub?screen_rows[1][x]&255:0;
+    if(behind && main==0x500) dst[x]=t->behind[sub];
+    else if(!(math&(1u<<((main>>8)&15)))) dst[x]=clipped?0:t->rgb[main&255];
+    else dst[x]=blend(t,clipped?0:t->parts[main&255],sub?t->parts[sub]:fixed,subtract,
+                      half && (sub || !add_sub));
   }
 }
 static void compose_row(const Ppu *p,const RasterLine *l,const uint8_t *brightness,
                         int width,uint32_t *dst) {
-  bool plain=fast_rows && !g_ppu->extraObjectCount && !window_used(p,5);
-  for(int layer=0;layer<5 && plain;++layer)
-    if(layer!=3 && ((p->screenWindowed[0]|p->screenWindowed[1])&(1u<<layer)) &&
-       window_used(p,layer)) plain=false;
-  if(!plain) {
+  if(!fast_rows || g_ppu->extraObjectCount) {
     for(int sx=0;sx<width;++sx) {
       const uint16_t bg[3]={layer_rows[0][sx],layer_rows[1][sx],layer_rows[2][sx]};
       dst[sx]=compose(p,l,brightness,bg,objects[sx],sx-view_x);
     }
     return;
   }
-  /* Without windows the rules are the same for the whole line. */
-  const bool clipped=window_condition(p->cgwsel>>6,false);
-  const unsigned math=window_condition((p->cgwsel>>4)&3,false)?0:p->cgadsub&63;
-  const bool add_sub=math && (p->cgwsel&2);
   /* The palette rarely changes between lines. */
-  static RENDER_LOCAL struct { uint16_t palette[256]; uint32_t rgb[256]; int light; } table;
-  const int light=clipped?1:2+(p->inidisp&15);
+  static RENDER_LOCAL BlendTable table;
+  const int light=1+(p->inidisp&15);
   if(table.light!=light || memcmp(table.palette,l->palette,sizeof(table.palette))) {
     memcpy(table.palette,l->palette,sizeof(table.palette));
     table.light=light;
+    table.behind_rules=0;
+    for(int i=0;i<32;++i) {
+      table.red[i]=(uint32_t)brightness[i]<<16;
+      table.green[i]=(uint32_t)brightness[i]<<8;
+      table.blue[i]=brightness[i];
+    }
     for(int i=0;i<256;++i) {
-      unsigned c=clipped?0:l->palette[i];
-      table.rgb[i]=(uint32_t)brightness[c&31]<<16|(uint32_t)brightness[(c>>5)&31]<<8|
-          brightness[(c>>10)&31];
+      const unsigned c=l->palette[i];
+      table.parts[i]=apart(c);
+      table.rgb[i]=table.red[c&31]|table.green[c>>5&31]|table.blue[c>>10&31];
     }
   }
-  screen_row(p,0,width,screen_rows[0]);
-  if(add_sub) screen_row(p,1,width,screen_rows[1]);
-  const uint32_t backdrop=colour(p,l->palette,brightness,0x500,0x500,false,0);
-  for(int sx=0;sx<width;++sx) {
-    unsigned main=screen_rows[0][sx], sub=add_sub?screen_rows[1][sx]:0x500;
-    if(!(math&(1u<<((main>>8)&15)))) dst[sx]=table.rgb[main&255];
-    else if(main==0x500 && !(sub&255)) dst[sx]=backdrop;
-    else dst[sx]=colour(p,l->palette,brightness,(uint16_t)main,(uint16_t)sub,false,sx);
+  /* Cut the line where a window begins or ends. */
+  int cuts[6]={0,width}, count=2;
+  if(p->windowsel&0xaaaaaa) {
+    const int edges[4]={p->window1left,p->window1right+1,p->window2left,p->window2right+1};
+    for(int i=0;i<4;++i) {
+      int at=edges[i]+view_x, place=count;
+      if(at<=0 || at>=width) continue;
+      while(cuts[place-1]>at) { cuts[place]=cuts[place-1];--place; }
+      cuts[place]=at;++count;
+    }
+  }
+  const unsigned windowed=p->screenWindowed[0]|p->screenWindowed[1];
+  for(int i=0;i+1<count;++i) {
+    if(cuts[i]==cuts[i+1]) continue;
+    const int x=cuts[i]-view_x;
+    unsigned hidden=0;
+    for(int layer=0;layer<5;++layer)
+      if((windowed&(1u<<layer)) && window(p,layer,x)) hidden|=1u<<layer;
+    compose_run(p,&table,p->screenEnabled[0]&~(p->screenWindowed[0]&hidden),
+                p->screenEnabled[1]&~(p->screenWindowed[1]&hidden),window(p,5,x),
+                cuts[i],cuts[i+1],dst);
   }
 }
 void SmwRendererSetFastRows(bool fast) { fast_rows=fast; }
@@ -854,12 +994,20 @@ typedef struct DrawJob {
   bool control, between, composed;
 } DrawJob;
 static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
-  (void)worker;
   const DrawJob *job=context;
+#if SMW_RENDER_PARALLEL && defined(__linux__)
+  /* A late picture shows less than a late game or late sound. */
+  static RENDER_LOCAL bool lowered;
+  if(worker && !lowered) { lowered=true;setpriority(PRIO_PROCESS,(id_t)syscall(SYS_gettid),10); }
+#else
+  (void)worker;
+#endif
   picture=job->picture;view=job->view;view_x=job->view_x;camera_behind=job->camera_behind;
   const int width=view.width, shift=background_shift();
   const uint8_t *stock=job->stock;
   const bool between=job->between, control=job->control;
+  SlotList list;
+  list_slots((int)begin,(int)end,between,&list);
   for(int y=(int)begin;y<(int)end;++y) {
     uint32_t *dst=(uint32_t *)(job->pixels+y*job->pitch);
     if(width!=job->surface_width) {
@@ -882,7 +1030,7 @@ static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
     if(raster.inidisp&128) { memset(dst,0,width*4); continue; }
     uint8_t brightness[32];
     for(int i=0;i<32;++i) brightness[i]=ppu_brightness_level(i,raster.inidisp&15);
-    sprites(&raster,l,y,between);
+    sprites(&raster,l,y,between,&list);
     if(mode==7) {
       /* The boss arena retains its native projection. Compose the exposed
        * margins from the same captured affine layer, objects and lava color
@@ -943,7 +1091,7 @@ static void draw_picture(Picture *source,uint8_t *pixels,size_t pitch,const uint
   /* The game thread draws now and then while a detached picture is drawn. */
   static pthread_mutex_t busy=PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_lock(&busy);
-  if(!started) { started=true;workers=SnesRenderWorkersCreate(0); }
+  if(!started) { started=true;workers=SnesRenderWorkersCreate(SMW_RENDER_THREADS); }
   SnesRenderWorkersRun(workers,224,8,draw_lines,&job);
   pthread_mutex_unlock(&busy);
 #else

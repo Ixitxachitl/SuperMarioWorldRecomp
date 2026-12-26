@@ -21,6 +21,8 @@ list in `mods/`: widescreen and co-op, both off.
   feed the panel. The timings above are older than this, and it has only been
   tried under QEMU so far. `SNESRECOMP_SOUND_THREAD=0` and
   `SNESRECOMP_DRAW_ON_GAME_THREAD=1` turn the first two off for comparison.
+- Drawing runs at a lower priority than the game and its sound, on two threads.
+  When the processor is busy, pictures are skipped before sound is.
 - SDL queues one picture less than usual, which shows a button press about 21 ms
   sooner. `SDL_VIDEO_DOUBLE_BUFFER=0` restores the queue.
 - **Not done:** `.deb` packaging.
