@@ -4,7 +4,7 @@
   "name": "Super Mario World",
   "players": 2,
   "identity": "rom_identity.txt",
-  "mods": "mods/preloaded",
+  "mods": "cardputer-zero/mods",
   "widescreen": true,
   "netplay": false,
   "foreign_controllers": true,
