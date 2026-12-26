@@ -31,7 +31,7 @@ static inline uint32_t *SecondScreenPixels(SecondScreenShared *s, uint32_t buffe
   return (uint32_t *)((uint8_t *)s + kSecondScreenHeader + (size_t)buffer * kSecondScreenBuffer);
 }
 
-/* On the game thread. H goes from the panel to HDMI to both; F puts HDMI in a
+/* On the game thread. H goes from the panel to both to HDMI; F puts HDMI in a
  * window on the desktop there, or back to full screen. */
 void SecondScreenKey(int key);
 /* Once per frame, on the game thread: goes back to the panel when HDMI fails. */

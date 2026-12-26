@@ -72,7 +72,7 @@ Unpacking a newer one over it keeps saves, settings and keys.
 | `Q` / `E` | L / R |
 | `Enter` / `Space` | Start / Select |
 | `V` | Next view: filled, wider level view, original shape |
-| `H` | Next screen: HDMI, both, built-in |
+| `H` | Next screen: both, HDMI only, built-in |
 | `F` | HDMI: window or full screen |
 | `Esc` held for 1 second | Quit |
 

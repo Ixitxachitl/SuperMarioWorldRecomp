@@ -127,12 +127,12 @@ static bool start_helper(void) {
 }
 
 static void next_screen(void) {
-  if (mode == kHdmi) {
-    send_to(kBoth);
-    snes_osd_push("Screen: both", 1500);
+  if (mode == kBoth) {
+    send_to(kHdmi);
+    announced = false;
     return;
   }
-  if (mode == kBoth) {
+  if (mode == kHdmi) {
     send_to(kPanel);
     atomic_store(&shared->stop, 1);
     snes_osd_push("Screen: built-in", 1500);
@@ -149,7 +149,7 @@ static void next_screen(void) {
   }
   countdown = stuck = 0;
   announced = false;
-  send_to(kHdmi);
+  send_to(kBoth); /* first, so that the panel stays on while HDMI opens */
   snes_osd_push("Opening HDMI...", 1500);
 }
 void SecondScreenKey(int key) {

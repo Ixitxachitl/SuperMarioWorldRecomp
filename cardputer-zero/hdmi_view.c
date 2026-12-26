@@ -4,12 +4,15 @@
 #include "second_screen.h"
 #include <SDL.h>
 #include <dirent.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static SDL_Window *window;
@@ -19,20 +22,42 @@ static int picture_width, picture_height;
 static int window_width, window_height;
 enum { kEnlarge = 3 };
 
+/* SDL reports a picture that did not reach the screen only in its log. */
+static bool failed;
+static void SDLCALL on_log(void *unused, int category, SDL_LogPriority priority, const char *message) {
+  static int lines;
+  (void)unused;
+  if (category == SDL_LOG_CATEGORY_VIDEO && priority >= SDL_LOG_PRIORITY_ERROR) failed = true;
+  if (lines < 20) { ++lines; printf("HDMI: %s\n", message); }
+}
+static bool answers(const char *directory, const char *name) {
+  struct sockaddr_un address = {.sun_family = AF_UNIX};
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, name) >=
+      (int)sizeof(address.sun_path)) return false;
+  const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return false;
+  const bool yes = !connect(s, (struct sockaddr *)&address, sizeof(address));
+  if (!yes) printf("HDMI: %s: %s\n", name, strerror(errno));
+  close(s);
+  return yes;
+}
 /* A service or an SSH login is not told about the desktop. Its socket is there
- * all the same. */
+ * all the same, perhaps next to one left by a desktop that has ended. */
 static void find_desktop(void) {
   const char *runtime = getenv("XDG_RUNTIME_DIR");
-  if (getenv("WAYLAND_DISPLAY") || !runtime) return;
-  DIR *d = opendir(runtime);
-  if (!d) return;
-  struct dirent *e;
-  while ((e = readdir(d)))
-    if (!strncmp(e->d_name, "wayland-", 8) && !strstr(e->d_name, ".lock")) {
-      setenv("WAYLAND_DISPLAY", e->d_name, 1);
-      break;
-    }
-  closedir(d);
+  if (getenv("WAYLAND_DISPLAY")) return;
+  DIR *d = runtime ? opendir(runtime) : NULL;
+  bool found = false;
+  if (d) {
+    struct dirent *e;
+    while (!found && (e = readdir(d)))
+      if (!strncmp(e->d_name, "wayland-", 8) && !strstr(e->d_name, ".lock") && answers(runtime, e->d_name)) {
+        setenv("WAYLAND_DISPLAY", e->d_name, 1);
+        found = true;
+      }
+    closedir(d);
+  }
+  if (!found) printf("HDMI: no desktop answers in %s\n", runtime ? runtime : "(no XDG_RUNTIME_DIR)");
 }
 static bool open_with(const char *driver, bool windowed) {
   if (SDL_VideoInit(driver)) {
@@ -130,11 +155,13 @@ int main(int argc, char **argv) {
   if (s->front > 2) return 1;
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1"); /* SIGTERM ends it at once */
   SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2"); /* the device's own; others if it is missing */
+  SDL_LogSetOutputFunction(on_log, NULL);
   find_desktop();
   bool windowed = atomic_load(&s->windowed);
   if (!(getenv("WAYLAND_DISPLAY") && open_with("wayland", windowed)) &&
       !(getenv("DISPLAY") && open_with("x11", windowed)) && !open_with("KMSDRM", false)) return 1;
   bool shown = false;
+  int code = 0;
   while (!atomic_load(&s->stop) && getppid() == game) {
     SDL_Event event;
     bool redraw = false, quit = false;
@@ -151,11 +178,18 @@ int main(int argc, char **argv) {
       redraw = true;
     }
     if (take_picture(s) || (redraw && shown)) {
+      failed = false;
       show(s);
+      if (failed) {
+        /* Something else, such as a desktop, holds this screen. */
+        if (!shown) { code = 1; break; }
+        SDL_Delay(10);
+        continue; /* not counted, so the game goes back to its panel */
+      }
       atomic_fetch_add(&s->shown, 1);
       if (!shown) { shown = true; atomic_store(&s->state, kSecondScreen_Showing); }
     } else SDL_Delay(1);
   }
   SDL_Quit();
-  return 0;
+  return code;
 }
