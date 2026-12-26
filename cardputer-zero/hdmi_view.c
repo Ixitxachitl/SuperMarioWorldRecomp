@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -20,7 +21,18 @@ static SDL_Renderer *renderer;
 static SDL_Texture *picture, *enlarged;
 static int picture_width, picture_height;
 static int window_width, window_height;
-enum { kEnlarge = 3 };
+enum { kEnlarge = 2 };
+/* A desktop enlarges a smaller full-screen picture itself, often in the display
+ * hardware. Drawing all of 1920x1080 here is too much for a CardputerZero. */
+static Uint32 fullscreen = SDL_WINDOW_FULLSCREEN_DESKTOP;
+static void choose_fullscreen(int display, const char *driver) {
+  const SDL_DisplayMode wanted = {.w = 1280, .h = 720};
+  SDL_DisplayMode mode, desktop;
+  if (strcmp(driver, "wayland") || SDL_GetDesktopDisplayMode(display, &desktop) || desktop.h <= 720 ||
+      desktop.w * 9 != desktop.h * 16 || !SDL_GetClosestDisplayMode(display, &wanted, &mode) ||
+      mode.w != 1280 || mode.h != 720 || SDL_SetWindowDisplayMode(window, &mode)) return;
+  fullscreen = SDL_WINDOW_FULLSCREEN;
+}
 
 /* SDL reports a picture that did not reach the screen only in its log. */
 static bool failed;
@@ -77,8 +89,10 @@ static bool open_with(const char *driver, bool windowed) {
   if (chosen >= 0 && !(area.w == 320 && area.h == 170))
     window = SDL_CreateWindow("Super Mario World", SDL_WINDOWPOS_CENTERED_DISPLAY(chosen),
                               SDL_WINDOWPOS_CENTERED_DISPLAY(chosen), window_width, window_height,
-                              SDL_WINDOW_RESIZABLE | (windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
+                              SDL_WINDOW_RESIZABLE);
   if (window) {
+    choose_fullscreen(chosen, driver);
+    if (!windowed) SDL_SetWindowFullscreen(window, fullscreen);
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
   }
@@ -91,7 +105,9 @@ static bool open_with(const char *driver, bool windowed) {
   }
   SDL_RendererInfo info;
   SDL_GetRendererInfo(renderer, &info);
-  printf("HDMI: %s, %s, %dx%d\n", driver, info.name, area.w, area.h);
+  int width = 0, height = 0;
+  SDL_GetRendererOutputSize(renderer, &width, &height);
+  printf("HDMI: %s, %s, %dx%d on %dx%d\n", driver, info.name, width, height, area.w, area.h);
   SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
   SDL_DisableScreenSaver();
   return true;
@@ -160,7 +176,10 @@ int main(int argc, char **argv) {
   bool windowed = atomic_load(&s->windowed);
   if (!(getenv("WAYLAND_DISPLAY") && open_with("wayland", windowed)) &&
       !(getenv("DISPLAY") && open_with("x11", windowed)) && !open_with("KMSDRM", false)) return 1;
+  setpriority(PRIO_PROCESS, 0, 5); /* the game and its sound come first */
   bool shown = false;
+  unsigned pictures = 0, busy = 0;
+  Uint32 since = SDL_GetTicks();
   int code = 0;
   while (!atomic_load(&s->stop) && getppid() == game) {
     SDL_Event event;
@@ -172,14 +191,17 @@ int main(int argc, char **argv) {
     if (quit) break;
     if (windowed != (bool)atomic_load(&s->windowed)) {
       windowed = !windowed;
-      SDL_SetWindowFullscreen(window, windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+      SDL_SetWindowFullscreen(window, windowed ? 0 : fullscreen);
       if (windowed) SDL_SetWindowSize(window, window_width, window_height);
       SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
       redraw = true;
     }
     if (take_picture(s) || (redraw && shown)) {
+      const Uint32 before = SDL_GetTicks();
       failed = false;
       show(s);
+      busy += SDL_GetTicks() - before;
+      ++pictures;
       if (failed) {
         /* Something else, such as a desktop, holds this screen. */
         if (!shown) { code = 1; break; }
@@ -188,8 +210,12 @@ int main(int argc, char **argv) {
       }
       atomic_fetch_add(&s->shown, 1);
       if (!shown) { shown = true; atomic_store(&s->state, kSecondScreen_Showing); }
-    } else SDL_Delay(1);
+    } else SDL_Delay(2);
   }
+  since = SDL_GetTicks() - since;
+  if (pictures && since)
+    printf("HDMI: %u pictures, %.1f a second, %.1f ms each\n", pictures, pictures * 1000.0 / since,
+           (double)busy / pictures);
   SDL_Quit();
   return code;
 }

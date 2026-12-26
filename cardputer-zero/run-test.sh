@@ -54,7 +54,7 @@ if [ ! -s timing.csv ]; then
     grep -v '^{"snesrecomp' run.log | tail -n 25
     exit 1
 fi
-grep -E '^Renderer:|^Display:|SDL init ok' run.log
+grep -E '^Renderer:|^Display:|^HDMI:|SDL init ok' run.log
 sed -n 's/^Sound:.*"underrun_events":\([0-9]*\).*"stretch_frames":\([0-9]*\).*"recoveries":\([0-9]*\).*/Sound: ran dry \1 times, \2 samples stretched, \3 restarts/p' run.log
 awk -F, '
 NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }

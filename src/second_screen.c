@@ -152,13 +152,18 @@ static void next_screen(void) {
   send_to(kBoth); /* first, so that the panel stays on while HDMI opens */
   snes_osd_push("Opening HDMI...", 1500);
 }
-void SecondScreenKey(int key) {
-  if (key == 'h') next_screen();
-  else if (key == 'f' && mode != kPanel) {
+bool SecondScreenKey(int key) {
+  if (key == 'h') {
+    next_screen();
+    return true;
+  }
+  if (key == 'f' && mode != kPanel) {
     const uint32_t windowed = !atomic_load(&shared->windowed);
     atomic_store(&shared->windowed, windowed);
     snes_osd_push(windowed ? "HDMI: window" : "HDMI: full screen", 1500);
+    return true;
   }
+  return false;
 }
 void SecondScreenPoll(void) {
   if (mode == kPanel) {

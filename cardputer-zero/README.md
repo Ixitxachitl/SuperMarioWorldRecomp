@@ -73,7 +73,7 @@ Unpacking a newer one over it keeps saves, settings and keys.
 | `Enter` / `Space` | Start / Select |
 | `V` | Next view: filled, wider level view, original shape |
 | `H` | Next screen: both, HDMI only, built-in |
-| `F` | HDMI: window or full screen |
+| `F` | HDMI: window or full screen. Without HDMI: frame rate on or off |
 | `Esc` held for 1 second | Quit |
 
 The keys, apart from `V`, `H`, `F` and `Esc`, are in `keybinds.ini`.
