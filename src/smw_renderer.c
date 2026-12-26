@@ -10,13 +10,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-/* 1: this renderer draws every level picture, also at the native width, on
- * several cores, and the PPU leaves out the pixels of the lines it owns. */
+/* 1: this renderer draws every mode 1 line, also at the native width, on
+ * several cores, and the PPU leaves out those pixels. */
 #ifndef SMW_RENDER_PARALLEL
 #define SMW_RENDER_PARALLEL 0
 #endif
 #if SMW_RENDER_PARALLEL
 #include "render_workers.h"
+#include <pthread.h>
 #endif
 #ifdef _MSC_VER
 #define RENDER_LOCAL __declspec(thread)
@@ -33,19 +34,13 @@ typedef struct RasterLine {
 #ifndef SMW_RASTER_FULL_COPY
 #define SMW_RASTER_FULL_COPY 0
 #endif
-static SnesRasterSnapshotStore vram_snapshots;
-static bool capture_failed;
 static struct {
   const Ppu *ppu;
   uint32_t writes;
   bool tracking, uncertain;
 } hardware_raster;
 typedef struct OamOwner { int x; uint16_t position, attr; bool valid; } OamOwner;
-static RasterLine lines[224];
-static PpuOverlayCapture obj_capture[224];
-static PpuOverlayCapture bg3_capture[224];
-static uint8_t frame_ram[0x20000];
-static OamOwner pending[128], latched[128];
+static OamOwner pending[128];
 typedef struct SpriteOwner { int x,y; bool valid, exact; } SpriteOwner;
 static SpriteOwner sprite_owners[64];
 typedef struct SpriteDraw {
@@ -54,8 +49,38 @@ typedef struct SpriteDraw {
   int behind[2];
 } SpriteDraw;
 typedef struct DrawList { SpriteDraw *items; size_t count, capacity; } DrawList;
-static DrawList pending_draws, latched_draws;
-static size_t draw_start[129];
+static DrawList pending_draws;
+/* One captured picture: all that drawing it needs. The game thread fills the
+ * working one. A detached one can be drawn elsewhere while the game goes on. */
+typedef struct Picture {
+  RasterLine *own_lines;
+  SnesRasterSnapshotStore own_vram_snapshots;
+  PpuOverlayCapture own_obj_capture[224], own_bg3_capture[224];
+  uint8_t own_frame_ram[0x20000];
+  OamOwner own_latched[128];
+  DrawList own_latched_draws;
+  size_t own_draw_start[129];
+  unsigned own_captured;
+  int own_native_x;
+  bool own_capture_failed, own_level_scene;
+  SmwViewport viewport;
+  uint32_t *stock;
+} Picture;
+static RasterLine working_lines[224];
+static Picture working={.own_lines=working_lines};
+static RENDER_LOCAL Picture *picture=&working;
+#define lines (picture->own_lines)
+#define vram_snapshots (picture->own_vram_snapshots)
+#define obj_capture (picture->own_obj_capture)
+#define bg3_capture (picture->own_bg3_capture)
+#define frame_ram (picture->own_frame_ram)
+#define latched (picture->own_latched)
+#define latched_draws (picture->own_latched_draws)
+#define draw_start (picture->own_draw_start)
+#define captured (picture->own_captured)
+#define native_x (picture->own_native_x)
+#define capture_failed (picture->own_capture_failed)
+#define level_scene (picture->own_level_scene)
 static struct {
   bool active;
   unsigned kind, index;
@@ -64,9 +89,9 @@ static struct {
   SpriteOwner inferred[64];
 } actor_draw;
 static bool actors_ran;
-static unsigned captured;
-static int native_x;
-static bool level_scene;
+/* The view being drawn: the picture's own, or its native part alone. */
+static RENDER_LOCAL int view_x;
+static RENDER_LOCAL SmwViewport view={256,0,4.0/3};
 /* One line's scratch, one copy for each thread that draws lines. */
 static RENDER_LOCAL Ppu raster;
 static RENDER_LOCAL uint16_t objects[SMW_RENDER_MAX_WIDTH];
@@ -80,14 +105,15 @@ static uint32_t native_control[256*224];
 enum { MAX_MOTION = 8 };
 typedef struct Scene {
   bool valid;
-  int camera[2], native_x;
+  int camera[2], offset;
   uint16_t scroll[224][2][3], oam[256];
   uint8_t high[32];
   DrawList draws;
 } Scene;
 static Scene scenes[2], *newer = &scenes[0], *older = &scenes[1];
 static double phase = 1;
-static int slot_behind[128][2], camera_behind;
+static int slot_behind[128][2];
+static RENDER_LOCAL int camera_behind;
 int SmwRendererNativeOffset(void) { return g_smw_video.enabled ? native_x : 0; }
 bool SmwRendererIsLevelScene(void) { return level_scene; }
 static bool world_layer(unsigned layer) {
@@ -111,14 +137,14 @@ static int background_shift(void) {
   if (world_layer(1)) return 0;
   /* $00:F79D: BG2 follows BG1 at zero, full or half speed. Project that
    * camera component from the visible origin, not the embedded 256px view.
-   * Otherwise the left clamp drags scenery with Mario until native_x stops
+   * Otherwise the left clamp drags scenery with Mario until view_x stops
    * growing. The difference retains captured animation/IRQ/HDMA offsets and
    * native integer rounding, with no history to reset on load or resize. */
   unsigned setting = frame_ram[0x1413];
-  if (!setting) return native_x;
+  if (!setting) return view_x;
   if (setting == 1) return 0;
-  int camera = read16(frame_ram,0x1a)-camera_behind, origin = camera-native_x;
-  return native_x + origin/2 - camera/2;
+  int camera = read16(frame_ram,0x1a)-camera_behind, origin = camera-view_x;
+  return view_x + origin/2 - camera/2;
 }
 static unsigned rom16(unsigned bank, unsigned a) {
   if (!g_rom || a < 0x8000 || a > 0xfffe || bank > 15) return 0;
@@ -279,7 +305,10 @@ void SmwRendererLatchFrame(void) {
   }
   pending_draws.count=0;actors_ran=false;
 }
+/* The slot that took the newest capture, or -1 while the game still has it. */
+static int taken=-1;
 void SmwRendererBeginFrame(void) {
+  taken=-1;
   captured = 0;
   hardware_raster.tracking=false;
   if (!g_smw_video.enabled) return;
@@ -330,7 +359,7 @@ void SmwRendererCaptureLine(const Ppu *p, int line) {
 }
 SmwRasterStats SmwRendererGetRasterStats(void) {
   return (SmwRasterStats){vram_snapshots.copied_bytes,
-      vram_snapshots.allocated * vram_snapshots.image_bytes, sizeof(lines),
+      vram_snapshots.allocated * vram_snapshots.image_bytes, 224*sizeof(RasterLine),
       vram_snapshots.compared_bytes, vram_snapshots.count};
 }
 
@@ -340,7 +369,7 @@ void SmwRendererCompleteFrame(void) {
   scene->valid=g_smw_video.enabled && !capture_failed && captured==224;
   if (!scene->valid) return;
   for (int axis=0;axis<2;++axis) scene->camera[axis]=(int16_t)read16(frame_ram,0x1a+axis*2);
-  scene->native_x=native_x;
+  scene->offset=native_x;
   for (int y=0;y<224;++y) {
     memcpy(&raster,lines[y].regs,sizeof(lines[y].regs));
     memcpy(scene->scroll[y][0],raster.hScroll,sizeof(scene->scroll[y][0]));
@@ -373,7 +402,6 @@ static bool prepare_between(void) {
   if (phase>=1 || !newer->valid || !older->valid || g_ppu->extraObjectCount) return false;
   const int pan[2]={newer->camera[0]-older->camera[0],newer->camera[1]-older->camera[1]};
   if (abs(pan[0])>MAX_MOTION || abs(pan[1])>MAX_MOTION) return false;
-  camera_behind=behind(pan[0]);
   /* A piece without an earlier position of its own moves with the level. */
   for (unsigned slot=0;slot<128;++slot) {
     unsigned now=newer->oam[slot*2]>>8, before=older->oam[slot*2]>>8;
@@ -488,7 +516,7 @@ static uint32_t colour(const Ppu *p, const uint16_t *palette, const uint8_t *bri
 static bool window(const Ppu *p, int layer, int x) {
   unsigned flags = (p->windowsel >> (layer*4)) & 15;
   if (!(flags&10)) return false;
-  int left = -native_x, right = g_smw_viewport.width-native_x-1;
+  int left = -view_x, right = view.width-view_x-1;
   int l1 = p->window1left ? p->window1left : left;
   int r1 = p->window1right == 255 ? right : p->window1right;
   int l2 = p->window2left ? p->window2left : left;
@@ -530,11 +558,11 @@ static uint16_t background(const Ppu *p, const RasterLine *l, unsigned layer, in
    * TIME/coins/score at right. Sample their original tiles without stretching
    * glyphs or depending on the gameplay camera's position at a level edge. */
   if (layer == 2 && y <= 40) {
-    int sx = x + native_x, width = g_smw_viewport.width;
+    int sx = x + view_x, width = view.width;
     if (sx < 112) x = sx;
     else if (sx >= width - 112) x = sx - (width - 256);
-    else if (sx >= g_smw_viewport.extra + 112 && sx < g_smw_viewport.extra + 144)
-      x = sx - g_smw_viewport.extra;
+    else if (sx >= view.extra + 112 && sx < view.extra + 144)
+      x = sx - view.extra;
     else return 0;
   }
   if (layer == 2 && (y <= 40 || frame_ram[0x1426]) && (x < 0 || x >= 256)) return 0;
@@ -633,19 +661,19 @@ static void background_row(const Ppu *p,const RasterLine *l,unsigned layer,int y
       !(layer==0 && (castle_entrance() || short_ground_scene())) &&
       !(layer==2 && (bg3_capture[y-1].flags&kPpuOverlayFlag_RemoveFromGame));
   if(!plain) {
-    for(int sx=0;sx<width;++sx) out[sx]=background(p,l,layer,sx-native_x,y,shift);
+    for(int sx=0;sx<width;++sx) out[sx]=background(p,l,layer,sx-view_x,y,shift);
     return;
   }
   if(layer==2 && y<=40) {
     /* The anchored HUD groups, as background() places them. */
     memset(out,0,width*sizeof(*out));
-    background_span(p,l,layer,112,y,32,out+g_smw_viewport.extra+112);
+    background_span(p,l,layer,112,y,32,out+view.extra+112);
     background_span(p,l,layer,144,y,112,out+width-112);
     background_span(p,l,layer,0,y,112,out);
   } else if(layer==2 && frame_ram[0x1426]) {
     memset(out,0,width*sizeof(*out));
-    background_span(p,l,layer,0,y,256,out+native_x);
-  } else background_span(p,l,layer,shift-native_x,y,width,out);
+    background_span(p,l,layer,0,y,256,out+view_x);
+  } else background_span(p,l,layer,shift-view_x,y,width,out);
 }
 /* OAMADD selects the frontmost sprite while priority rotation is on. */
 static unsigned first_object(const Ppu *p) { return PPU_objPriority(p)?p->oamaddl>>1:0; }
@@ -668,7 +696,7 @@ static void sprite_piece(const Ppu *p,const RasterLine *l,int y,unsigned slot,
   /* Overlay regions use native coordinates, before HUD relocation. */
   int capture_x=x;
   if ((slot==56 || slot==0) && pos==0x0f78 && item>=1 && item<=4 &&
-      (attr&255)==item_tiles[item-1]) x += g_smw_viewport.extra-native_x;
+      (attr&255)==item_tiles[item-1]) x += view.extra-view_x;
   if(attr&0x8000) row=size-1-row;
   unsigned base=(p->obsel&7)*8192;
   if(attr&256) base+=(((p->obsel>>3)&3)+1)*4096;
@@ -677,8 +705,8 @@ static void sprite_piece(const Ppu *p,const RasterLine *l,int y,unsigned slot,
   unsigned layer=attr&0x800?4:6;
   for(int col=0;col<size;++col) {
     if(remove && capture_x+col >= capture->x0 && capture_x+col < capture->x1) continue;
-    int dest=x+col+native_x;
-    if(dest<0 || dest>=g_smw_viewport.width) continue;
+    int dest=x+col+view_x;
+    if(dest<0 || dest>=view.width) continue;
     int cx=attr&0x4000?size-1-col:col;
     unsigned tile=(((((attr&255)>>4)+row/8)&15)<<4)|(((attr&15)+cx/8)&15);
     unsigned pixel=tile_pixel(l->vram,base+tile*16,cx&7,row&7,4);
@@ -690,10 +718,10 @@ static void sprite_piece(const Ppu *p,const RasterLine *l,int y,unsigned slot,
 }
 static void sprites(const Ppu *p, const RasterLine *l, int y, bool between) {
   static const int still[2];
-  memset(objects,0,g_smw_viewport.width*sizeof(*objects));
+  memset(objects,0,view.width*sizeof(*objects));
   if(g_ppu->extraObjectCount) {
-    memset(object_colors,0,g_smw_viewport.width*sizeof(*object_colors));
-    memset(object_order,0xff,g_smw_viewport.width*sizeof(*object_order));
+    memset(object_colors,0,view.width*sizeof(*object_colors));
+    memset(object_order,0xff,view.width*sizeof(*object_order));
   }
   const unsigned first=first_object(p);
   for (int rank=127;rank>=0;--rank) {
@@ -727,12 +755,12 @@ static void sprites(const Ppu *p, const RasterLine *l, int y, bool between) {
       unsigned tile=attr&255;
       if((pos>>8)!=0xc4 || tile<0x68 || tile>0x6e || (tile&1) || hi!=2)continue;
       int x=pos&255;
-      for(int copy=-((native_x+255)/256);copy<=(g_smw_viewport.width-native_x+255)/256;++copy)
+      for(int copy=-((view_x+255)/256);copy<=(view.width-view_x+255)/256;++copy)
         if(copy)sprite_piece(p,l,y,slot,pos,attr,hi,x+copy*256,0);
     }
   }
   if(g_ppu->extraObjectCount)PpuComposeExtraObjects(g_ppu->extraObjects,g_ppu->extraObjectCount,
-      y,-native_x,(size_t)g_smw_viewport.width,first,objects,object_colors,object_order);
+      y,-view_x,(size_t)view.width,first,objects,object_colors,object_order);
 }
 static uint32_t compose(const Ppu *p, const RasterLine *l, const uint8_t *brightness,
                         const uint16_t *bg, uint16_t object, int x) {
@@ -747,7 +775,7 @@ static uint32_t compose(const Ppu *p, const RasterLine *l, const uint8_t *bright
        (!(p->screenWindowed[sub]&16) || !window(p,4,x)) &&
        object>screens[sub]) screens[sub]=object;
   }
-  return colour(p,l->palette,brightness,screens[0],screens[1],window(p,5,x),x+native_x);
+  return colour(p,l->palette,brightness,screens[0],screens[1],window(p,5,x),x+view_x);
 }
 /* A window that covers nothing on this line needs no test for each pixel. */
 static bool window_used(const Ppu *p,int layer) { return ((p->windowsel>>(layer*4))&10)!=0; }
@@ -771,7 +799,7 @@ static void compose_row(const Ppu *p,const RasterLine *l,const uint8_t *brightne
   if(!plain) {
     for(int sx=0;sx<width;++sx) {
       const uint16_t bg[3]={layer_rows[0][sx],layer_rows[1][sx],layer_rows[2][sx]};
-      dst[sx]=compose(p,l,brightness,bg,objects[sx],sx-native_x);
+      dst[sx]=compose(p,l,brightness,bg,objects[sx],sx-view_x);
     }
     return;
   }
@@ -809,28 +837,35 @@ bool SmwRendererOwnsLine(const Ppu *p) {
     const char *directory=getenv("SMW_RENDER_DIAGNOSTICS");
     diagnostics=directory && *directory;
   }
-  return !diagnostics && g_smw_video.enabled && level_scene && !capture_failed &&
-      (p->bgmode&7)==1;
+  return !diagnostics && g_smw_video.enabled && !capture_failed && (p->bgmode&7)==1;
 #else
   (void)p;
   return false;
 #endif
 }
 typedef struct DrawJob {
+  Picture *picture;
   uint8_t *pixels;
   const uint8_t *stock;
   size_t pitch;
-  int width, shift;
+  /* The columns drawn, and the whole surface they are part of. */
+  SmwViewport view;
+  int view_x, left, surface_width, camera_behind;
   bool control, between, composed;
 } DrawJob;
 static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
   (void)worker;
   const DrawJob *job=context;
-  const int width=job->width, shift=job->shift;
+  picture=job->picture;view=job->view;view_x=job->view_x;camera_behind=job->camera_behind;
+  const int width=view.width, shift=background_shift();
   const uint8_t *stock=job->stock;
   const bool between=job->between, control=job->control;
   for(int y=(int)begin;y<(int)end;++y) {
     uint32_t *dst=(uint32_t *)(job->pixels+y*job->pitch);
+    if(width!=job->surface_width) {
+      memset(dst,0,job->surface_width*4);
+      dst+=job->left;
+    }
     const RasterLine *l=&lines[y];
     memcpy(&raster,l->regs,sizeof(l->regs));
     unsigned mode=raster.bgmode&7;
@@ -841,7 +876,7 @@ static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
     if(!job->composed || capture_failed || captured!=224 ||
        (mode!=1 && (mode!=7 || (raster.setini&0x40)))) {
       memset(dst,0,width*4);
-      memcpy(dst+native_x,stock+y*256*4,256*4);
+      memcpy(dst+view_x,stock+y*256*4,256*4);
       continue;
     }
     if(raster.inidisp&128) { memset(dst,0,width*4); continue; }
@@ -854,13 +889,13 @@ static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
        * window instead of leaving a black 86-pixel strip at the right edge. */
       SnesMode7HdTransform transform=SnesMode7HdMakeTransform(raster.m7matrix,raster.m7sel,y+1);
       for(int sx=0;sx<width;++sx) {
-        int x=sx-native_x;
+        int x=sx-view_x;
         if(x>=0 && x<256) continue;
         unsigned pixel=SnesMode7HdSample(&transform,l->vram,x,0);
         uint16_t bg[3]={pixel?(uint16_t)(0x5000|pixel):0,0,0};
         dst[sx]=compose(&raster,l,brightness,bg,objects[sx],x);
       }
-      memcpy(dst+native_x,stock+y*256*4,256*4);
+      memcpy(dst+view_x,stock+y*256*4,256*4);
       continue;
     }
     const unsigned enabled=raster.screenEnabled[0]|raster.screenEnabled[1];
@@ -874,7 +909,7 @@ static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
       /* Compare the original projection to the native PPU as well. This
        * checks every native-area pixel without excusing a sky rectangle
        * that could also contain broken foreground, sprites or color math. */
-      int sx=x+native_x;
+      int sx=x+view_x;
       if(sx<0 || sx>=width) continue;
       if(!shift) { native_control[y*256+x]=dst[sx]; continue; }
       const uint16_t bg[3]={layer_rows[0][sx],background(&raster,l,1,x,y+1,0),layer_rows[2][sx]};
@@ -882,30 +917,100 @@ static void draw_lines(void *context,size_t begin,size_t end,unsigned worker) {
     }
   }
 }
-void SmwRendererDraw(uint8_t *pixels,size_t pitch,const uint8_t *stock) {
-  const char *directory=getenv("SMW_RENDER_DIAGNOSTICS");
-  bool between=prepare_between();
-  const int current_x=native_x;
-  if(between) native_x-=behind(newer->native_x-older->native_x);
-  else camera_behind=0;
-  const int width=g_smw_viewport.width;
-  const DrawJob job={
-    .pixels=pixels,.stock=stock,.pitch=pitch,.width=width,.shift=background_shift(),
-    .control=directory && *directory,.between=between,
-    .composed=width==256 && !SMW_RENDER_PARALLEL?between:level_scene,
+static void draw_picture(Picture *source,uint8_t *pixels,size_t pitch,const uint8_t *stock,
+                         bool between,bool control) {
+  Picture *previous=picture;
+  picture=source;
+  DrawJob job={
+    .picture=source,.pixels=pixels,.stock=stock,.pitch=pitch,
+    .view=source->viewport,.view_x=native_x,.surface_width=source->viewport.width,
+    .control=control,.between=between,
+    .composed=source->viewport.width==256 && !SMW_RENDER_PARALLEL?between:level_scene,
   };
-  if(job.control) memcpy(native_control,stock,sizeof(native_control));
+  if(between) {
+    job.camera_behind=behind(newer->camera[0]-older->camera[0]);
+    job.view_x-=behind(newer->offset-older->offset);
+  }
 #if SMW_RENDER_PARALLEL
+  /* Other screens have nothing beyond the native picture. */
+  if(!level_scene) {
+    job.view=(SmwViewport){256,0,4.0/3};
+    job.left=native_x;job.view_x=0;job.composed=true;
+  }
   /* The threads sleep between pictures and live as long as the game. */
   static SnesRenderWorkers *workers;
   static bool started;
+  /* The game thread draws now and then while a detached picture is drawn. */
+  static pthread_mutex_t busy=PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&busy);
   if(!started) { started=true;workers=SnesRenderWorkersCreate(0); }
-  if(job.composed) SnesRenderWorkersRun(workers,224,8,draw_lines,(void *)&job);
-  else
+  SnesRenderWorkersRun(workers,224,8,draw_lines,&job);
+  pthread_mutex_unlock(&busy);
+#else
+  draw_lines(&job,0,224,0);
 #endif
-    draw_lines((void *)&job,0,224,0);
-  native_x=current_x;
+  picture=previous;
 }
+#if SMW_RENDER_PARALLEL
+static Picture *detached[SMW_RENDER_SLOTS];
+#endif
+void SmwRendererDraw(uint8_t *pixels,size_t pitch,const uint8_t *stock) {
+  const char *directory=getenv("SMW_RENDER_DIAGNOSTICS");
+  const bool control=directory && *directory;
+  if(control) memcpy(native_control,stock,sizeof(native_control));
+#if SMW_RENDER_PARALLEL
+  if(taken>=0) { SmwRendererDrawDetached((unsigned)taken,pixels,pitch);return; }
+#endif
+  working.viewport=g_smw_viewport;
+  draw_picture(&working,pixels,pitch,stock,prepare_between(),control);
+}
+#if SMW_RENDER_PARALLEL
+bool SmwRendererDetach(unsigned slot,const uint8_t *stock) {
+  /* Extra objects belong to the live PPU. */
+  if(slot>=SMW_RENDER_SLOTS || taken>=0 || !g_smw_video.enabled || g_ppu->extraObjectCount) return false;
+  Picture *to=detached[slot];
+  if(!to) {
+    to=calloc(1,sizeof(*to));
+    RasterLine *rows=calloc(224,sizeof(*rows));
+    uint32_t *pixels=malloc(256*224*4);
+    if(!to || !rows || !pixels) { free(to);free(rows);free(pixels);return false; }
+    to->own_lines=rows;to->stock=pixels;
+    detached[slot]=to;
+  }
+  if(working.own_latched_draws.count>to->own_latched_draws.capacity) {
+    SpriteDraw *items=realloc(to->own_latched_draws.items,working.own_latched_draws.count*sizeof(*items));
+    if(!items) return false;
+    to->own_latched_draws.items=items;to->own_latched_draws.capacity=working.own_latched_draws.count;
+  }
+  /* The next frame captures all its lines again, so those can change hands.
+   * The game's own state goes on from here and must be copied. */
+  RasterLine *rows=to->own_lines;to->own_lines=working.own_lines;working.own_lines=rows;
+  SnesRasterSnapshotStore store=to->own_vram_snapshots;
+  to->own_vram_snapshots=working.own_vram_snapshots;working.own_vram_snapshots=store;
+  memcpy(to->own_obj_capture,working.own_obj_capture,sizeof(to->own_obj_capture));
+  memcpy(to->own_bg3_capture,working.own_bg3_capture,sizeof(to->own_bg3_capture));
+  memcpy(to->own_frame_ram,working.own_frame_ram,sizeof(to->own_frame_ram));
+  memcpy(to->own_latched,working.own_latched,sizeof(to->own_latched));
+  if(working.own_latched_draws.count)
+    memcpy(to->own_latched_draws.items,working.own_latched_draws.items,
+           working.own_latched_draws.count*sizeof(SpriteDraw));
+  to->own_latched_draws.count=working.own_latched_draws.count;
+  memcpy(to->own_draw_start,working.own_draw_start,sizeof(to->own_draw_start));
+  to->own_captured=working.own_captured;to->own_native_x=working.own_native_x;
+  to->own_capture_failed=working.own_capture_failed;to->own_level_scene=working.own_level_scene;
+  to->viewport=g_smw_viewport;
+  bool native=to->own_capture_failed || to->own_captured!=224;
+  for(int y=0;y<224 && !native;++y)
+    native=(to->own_lines[y].regs[offsetof(Ppu,bgmode)]&7)!=1;
+  if(native) memcpy(to->stock,stock,256*224*4);
+  taken=(int)slot;
+  return true;
+}
+void SmwRendererDrawDetached(unsigned slot,uint8_t *pixels,size_t pitch) {
+  Picture *from=slot<SMW_RENDER_SLOTS?detached[slot]:NULL;
+  if(from) draw_picture(from,pixels,pitch,(const uint8_t *)from->stock,false,false);
+}
+#endif
 
 /* A far object's wrapped native OAM can alias into the stock image, and a
  * piece whose OAM entry was reused is missing from it. Those footprints are

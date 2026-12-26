@@ -121,7 +121,11 @@ static void begin_raster(unsigned frame) {
   (void)frame; smw_falcon_presentation_prepare_ppu(g_ppu);
 }
 static void end_raster(const uint8_t *pixels,unsigned frame) {
-  (void)pixels; (void)frame; SmwRendererCompleteFrame(); SnesReplaySessionRendered();
+  (void)pixels; (void)frame;
+#if !SNESRECOMP_PRESENT_THREAD /* nothing is drawn between frames there */
+  SmwRendererCompleteFrame();
+#endif
+  SnesReplaySessionRendered();
 }
 /* The host passes 0 to ask only whether pictures are drawn between game frames. */
 static double presentation(double display_refresh) {
@@ -148,6 +152,11 @@ static int draw(uint8_t *dst,size_t pitch,const uint8_t *stock,int w,int h,doubl
 #endif
   return 1;
 }
+#if SNESRECOMP_PRESENT_THREAD
+static bool detach(unsigned slot,const uint8_t *stock) {
+  return !snes_foreign_active() && SmwRendererDetach(slot,stock);
+}
+#endif
 static void after(const SnesDesktopHostFrameStats *stats) {
   (void)stats; /* The shared replay host reports audio once per real frame. */
 #if SNESRECOMP_ENABLE_LUA
@@ -199,6 +208,9 @@ int main(int argc,char **argv) {
     .create_spc_player=create_spc,.replay_session=&kSmwReplaySession,
     .on_rom_loaded=rom_loaded,.on_machine_ready=ready,.on_reset=reset,.on_shutdown=stop,
     .prepare_frame=prepare,.begin_sim_frame=begin_raster,.end_sim_frame=end_raster,
+#if SNESRECOMP_PRESENT_THREAD
+    .detach_frame=detach,.draw_detached=SmwRendererDrawDetached,
+#endif
     .draw_frame=draw,.presentation_hz=presentation,.window_base_width=base_width,.compute_viewport=viewport,
     .after_run_frame=after,
 #if defined(SNES_HAS_LOBBY_CLIENT)

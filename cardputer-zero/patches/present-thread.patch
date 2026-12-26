@@ -1,3 +1,63 @@
+diff --git a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+index 26a360e..13842ee 100644
+--- a/runner/src/common_rtl.c
++++ b/runner/src/common_rtl.c
+@@ -2703,11 +2703,18 @@ static void rtl_apu_master_sync_locked(void) {
+ 
+ /* The same at a frame end. RtlRunFrame has already included any render-owned
+  * idle tail in master time; do not add another frame budget here. */
+-static void rtl_apu_master_frame_end_locked(void) {
++static bool (*s_apu_frame_runner)(uint64_t clock);
++void RtlSetApuFrameRunner(bool (*start)(uint64_t clock)) { s_apu_frame_runner = start; }
++void RtlRunApuFrame(uint64_t clock) {
++  RtlApuLock();
++  if (!apu_runThroughCycle(g_snes->apu, clock, 1u << 24))
++    fprintf(stderr, "[apu] frame-boundary master-clock sync timed out\n");
++  RtlApuUnlock();
++}
++static uint64_t rtl_apu_master_frame_end(void) {
+   if (g_extended_frame_timing)
+     (void)rtl_finish_apu_frame_clock();
+-  if (!apu_runThroughCycle(g_snes->apu, rtl_apu_read_last(), 1u << 24))
+-    fprintf(stderr, "[apu] frame-boundary master-clock sync timed out\n");
++  return rtl_apu_read_last();
+ }
+ 
+ /* A CPU read of an APU port: sync to that access's own clock. */
+@@ -2915,12 +2922,12 @@ static void rtl_sync_apu_frame_boundary(void) {
+     extern uint64_t snesrecomp_host_now_ns(void);
+     _t0 = snesrecomp_host_now_ns();
+   }
+-  RtlApuLock();
+   if (rtl_apu_master_clock()) {
+-    rtl_apu_master_frame_end_locked();
+-    RtlApuUnlock();
++    uint64_t clock = rtl_apu_master_frame_end();
++    if (!s_apu_frame_runner || !s_apu_frame_runner(clock)) RtlRunApuFrame(clock);
+     return;
+   }
++  RtlApuLock();
+   audio_trace_set_producer(AUDIO_TRACE_PRODUCER_CPU);
+   uint64_t before = g_snes->apu->portClock;
+   /* RtlRunFrame has already incremented snes_frame_counter. This is the exact
+diff --git a/runner/src/common_rtl.h b/runner/src/common_rtl.h
+index ecd58d6..2b569ab 100644
+--- a/runner/src/common_rtl.h
++++ b/runner/src/common_rtl.h
+@@ -346,6 +346,13 @@ void RtlAudioSetFastForward(bool active);
+  * and leave guest clocks and queued PCM untouched. Recursive calls, turbo, and
+  * speculative frames bypass it. Registration must not race producer calls. */
+ void RtlAudioSetProducerWait(void (*wait_for_consumer)(void));
++/* Lets the host run the sound chip up to a frame's end on another thread.
++ * start(clock) must arrange one RtlRunApuFrame(clock) there and return true;
++ * the host then finishes it before the game thread's next RtlApuLock and
++ * before any other use of the machine. The clock is fixed when the frame
++ * ends, so the sound is the same as without this. */
++void RtlSetApuFrameRunner(bool (*start)(uint64_t clock));
++void RtlRunApuFrame(uint64_t clock);
+ void RtlAudioWaitForConsumer(void);
+ /* Reset the netplay frame-locked SPC sample accumulator (call on session start). */
+ void RtlNetplayAudioReset(void);
 diff --git a/runner/src/desktop/config.c b/runner/src/desktop/config.c
 index 477aaf0..4bf7136 100644
 --- a/runner/src/desktop/config.c
@@ -42,10 +102,172 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..23de609 100644
+index 1c3b3fa..aea3f69 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
-@@ -3419,21 +3419,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
+@@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
+ static bool SeatHeldForOtherPad(int seat, uint32 joystick_id);
+ static void RefreshGameCursor(bool force);
+ static void SetOverlayModal(bool modal);
++#if SNESRECOMP_PRESENT_THREAD
++static void SoundWorkerFinish(void);
++#endif
+ static uint32 GetActiveControllers(void);
+ static void HandleVolumeAdjustment(int volume_adjustment);
+ static void ApplyVolume(void);
+@@ -1789,6 +1792,9 @@ static int ComposeStateThumbnail(uint32_t *dst, size_t cap, int *w, int *h) {
+ 
+ /* Snapshots and their thumbnails share the same completed raster boundary. */
+ static void NoteStateFrame(void) {
++#if SNESRECOMP_PRESENT_THREAD
++  if (snes_rewind_enabled()) SoundWorkerFinish(); /* it saves the machine */
++#endif
+   if (!g_snes->disableRender && g_ppu && g_ppu->renderBuffer) {
+     int width = g_game->native_widescreen ? g_snes_width : 256;
+     const uint32_t *frame = (const uint32_t *)g_ppu->renderBuffer;
+@@ -1960,6 +1966,27 @@ static void PrepareHdOsd(const SnesHdFrame *hd,int width,int height) {
+   }
+ }
+ 
++#if SNESRECOMP_PRESENT_THREAD
++static bool PresentThread_Detach(int width, int height);
++static bool g_overlay_modal;
++static bool g_frame_detached;
++/* The usual path draws on the game thread. It is needed when something goes on
++ * top of the picture or wants a copy of it. */
++static bool DetachFrame(void) {
++  static int wanted = -1;
++  if (wanted < 0)
++    wanted = !HostGetenv("SCREENSHOT") && !HostGetenv("SCREENSHOT_DIR") &&
++             !HostGetenv("PRESENT_LOG") && !HostGetenv("DRAW_ON_GAME_THREAD");
++  const uint32_t *image;
++  int w, h;
++  if (!wanted || g_overlay_modal || HeadlessCapture_Enabled() || HasHiresField() ||
++      snesrecomp_get_frame_blend() || g_present_frame == 0 ||
++      snes_osd_image(&image, &w, &h) || snes_osd_volume_image(&image, &w, &h))
++    return false;
++  return g_frame_detached = PresentThread_Detach(g_snes_width, g_snes_height);
++}
++#endif
++
+ static void DrawPpuFrameWithPerf(void) {
+   FrameTiming *timing_prior = BeginFrameTimingPresent(g_present_frame);
+   HostProfileToken profile_start = ProfileStart();
+@@ -2011,6 +2038,14 @@ static void DrawPpuFrameWithPerf(void) {
+       return;
+     }
+   }
++#if SNESRECOMP_PRESENT_THREAD
++  g_frame_detached = false;
++  if (DetachFrame()) {
++    ProfileEnd(kProfileCompose, profile_start);
++    EndFrameTimingPresent(timing_prior);
++    return;
++  }
++#endif
+   /* The completed simulation owns raster dimensions and line marks. A
+    * present must not rebind its buffers to a newer window size. */
+   SetPresenterDotScale(HasHiresField() ? 2 : 1);
+@@ -2940,6 +2975,14 @@ static void PresentFrozenWithOverlay(void) {
+     return;
+   }
+ 
++#if SNESRECOMP_PRESENT_THREAD
++  if (g_frame_detached) { /* no copy of it was made */
++    g_frame_detached = false;
++    RtlDrawPpuFrame(g_frozen_frame, (size_t)g_snes_width * 4, g_ppu_render_flags);
++    g_frozen_w = g_snes_width;
++    g_frozen_h = g_snes_height;
++  }
++#endif
+   if (g_frozen_w > 0 && g_frozen_h > 0)
+     snes_ovl_upscale_frame(pixel_buffer, pitch, draw_w, draw_h,
+                            (const uint32_t *)g_frozen_frame,
+@@ -3217,7 +3260,83 @@ static void ResetAudioTimeline(void) {
+ #endif
+ }
+ 
++#if SNESRECOMP_PRESENT_THREAD
++/* The sound chip's share of a frame, on its own thread. The game thread waits
++ * for it before it touches the machine again, so nothing else can tell. */
++static struct {
++  SDL_Thread *thread;
++  SDL_mutex *mutex;
++  SDL_cond *changed;
++  uint64_t clock;
++  bool running, stop;
++} g_sound_worker;
++/* Only the game thread may start or await a share. */
++static _Thread_local bool g_sound_pending;
++
++static int SoundWorkerMain(void *unused) {
++  (void)unused;
++  SDL_LockMutex(g_sound_worker.mutex);
++  for (;;) {
++    while (!g_sound_worker.running && !g_sound_worker.stop)
++      SDL_CondWait(g_sound_worker.changed, g_sound_worker.mutex);
++    if (!g_sound_worker.running) break;
++    SDL_UnlockMutex(g_sound_worker.mutex);
++    RtlRunApuFrame(g_sound_worker.clock);
++    SDL_LockMutex(g_sound_worker.mutex);
++    g_sound_worker.running = false;
++    SDL_CondBroadcast(g_sound_worker.changed);
++  }
++  SDL_UnlockMutex(g_sound_worker.mutex);
++  return 0;
++}
++static void SoundWorkerFinish(void) {
++  if (!g_sound_pending) return;
++  g_sound_pending = false;
++  SDL_LockMutex(g_sound_worker.mutex);
++  while (g_sound_worker.running)
++    SDL_CondWait(g_sound_worker.changed, g_sound_worker.mutex);
++  SDL_UnlockMutex(g_sound_worker.mutex);
++}
++static bool SoundWorkerStart(uint64_t clock) {
++  SoundWorkerFinish();
++  SDL_LockMutex(g_sound_worker.mutex);
++  g_sound_worker.clock = clock;
++  g_sound_worker.running = true;
++  SDL_CondBroadcast(g_sound_worker.changed);
++  SDL_UnlockMutex(g_sound_worker.mutex);
++  g_sound_pending = true;
++  return true;
++}
++static void SoundWorkerStop(void) {
++  RtlSetApuFrameRunner(NULL);
++  SoundWorkerFinish();
++  if (g_sound_worker.thread) {
++    SDL_LockMutex(g_sound_worker.mutex);
++    g_sound_worker.stop = true;
++    SDL_CondBroadcast(g_sound_worker.changed);
++    SDL_UnlockMutex(g_sound_worker.mutex);
++    SDL_WaitThread(g_sound_worker.thread, NULL);
++  }
++  if (g_sound_worker.changed) SDL_DestroyCond(g_sound_worker.changed);
++  if (g_sound_worker.mutex) SDL_DestroyMutex(g_sound_worker.mutex);
++  memset(&g_sound_worker, 0, sizeof(g_sound_worker));
++}
++static void SoundWorkerInit(void) {
++  const char *off = HostGetenv("SOUND_THREAD");
++  if (off && !strcmp(off, "0")) return;
++  g_sound_worker.mutex = SDL_CreateMutex();
++  g_sound_worker.changed = SDL_CreateCond();
++  if (g_sound_worker.mutex && g_sound_worker.changed)
++    g_sound_worker.thread = SDL_CreateThread(SoundWorkerMain, "sound", NULL);
++  if (g_sound_worker.thread) RtlSetApuFrameRunner(SoundWorkerStart);
++  else SoundWorkerStop();
++}
++#endif
++
+ void RtlApuLock(void) {
++#if SNESRECOMP_PRESENT_THREAD
++  SoundWorkerFinish();
++#endif
+   SDL_LockMutex(g_audio_mutex);
+   ++g_apu_lock_depth;
+ }
+@@ -3419,21 +3538,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
    }
  }
  
@@ -68,7 +290,7 @@ index 1c3b3fa..23de609 100644
    SnesDisplayViewport viewport;
    SnesDisplayAspect_ComputeViewport(width / g_present_horizontal_scale, height, output_width, output_height,
                                      SnesDisplayAspect_Clamp(g_config.display_aspect),
-@@ -3450,6 +3436,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
+@@ -3450,6 +3555,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
    g_sdl_present_rect.h = viewport.height;
    g_sdl_renderer_rect.w = width;
    g_sdl_renderer_rect.h = height;
@@ -93,32 +315,35 @@ index 1c3b3fa..23de609 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3687,317 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3806,392 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
 +#if SNESRECOMP_PRESENT_THREAD
 +/* For a display that takes longer than a game frame to accept a picture. One
-+ * thread owns the renderer and always shows the newest finished picture; the
-+ * game never waits for it. g_renderer and g_texture stay NULL, so no other
++ * thread finishes the newest picture, another owns the renderer and always
++ * shows the newest finished one; the game never waits for either. g_renderer and g_texture stay NULL, so no other
 + * code can touch the renderer from the game thread. */
 +typedef struct PresentPicture {
 +  uint8 *pixels;
 +  size_t capacity;
 +  int width, height;
 +  SDL_Rect target;
++  bool detached; /* still has to be drawn */
++  uint32 *screen; /* the finished picture, at the size of the output */
++  int screen_width, screen_height;
 +} PresentPicture;
 +static struct {
-+  SDL_Thread *thread;
++  SDL_Thread *thread, *finisher;
 +  SDL_mutex *mutex;
-+  SDL_cond *wake, *started;
-+  PresentPicture pictures[3];
-+  int drawing, waiting, showing;  /* indexes into pictures */
-+  bool fresh, stop, ready, failed;
++  SDL_cond *wake, *done, *started;
++  PresentPicture pictures[5];
++  int drawing, waiting, finishing, finished, showing;  /* indexes into pictures */
++  bool fresh, finished_fresh, stop, ready, failed;
 +  int output_width, output_height;
-+  unsigned submitted, shown;
++  unsigned submitted, finished_count, shown;
 +  int last_width, last_height;
-+  double busy;
++  double busy, finishing_time;
 +} g_presenter;
 +
 +/* Each output pixel is the average of the source pixels it covers, so small
@@ -201,20 +426,63 @@ index 1c3b3fa..23de609 100644
 +  }
 +}
 +
++/* Finishes pictures: draws the detached ones and scales all of them, so that
++ * one is ready whenever the display is. */
++static int PresentThread_Finish(void *unused) {
++  (void)unused;
++  PresentScaler scaler = {0};
++  SDL_LockMutex(g_presenter.mutex);
++  for (;;) {
++    while (!g_presenter.fresh && !g_presenter.stop)
++      SDL_CondWait(g_presenter.wake, g_presenter.mutex);
++    if (g_presenter.stop) break;
++    const int index = g_presenter.waiting;
++    g_presenter.waiting = g_presenter.finishing;
++    g_presenter.finishing = index;
++    g_presenter.fresh = false;
++    const int width = g_presenter.output_width, height = g_presenter.output_height;
++    SDL_UnlockMutex(g_presenter.mutex);
++    double start = MonotonicSeconds();
++    PresentPicture *picture = &g_presenter.pictures[index];
++    if (picture->detached)
++      g_game->draw_detached((unsigned)index, picture->pixels, (size_t)picture->width * 4);
++    PresentThread_Scale(&scaler, picture, width, height);
++    const size_t size = (size_t)width * height * 4;
++    if (picture->screen_width != width || picture->screen_height != height) {
++      free(picture->screen);
++      picture->screen = malloc(size);
++      if (!picture->screen) Die("Picture allocation failed");
++      picture->screen_width = width;
++      picture->screen_height = height;
++    }
++    memcpy(picture->screen, scaler.output, size);
++    double elapsed = MonotonicSeconds() - start;
++    SDL_LockMutex(g_presenter.mutex);
++    g_presenter.finishing = g_presenter.finished;
++    g_presenter.finished = index;
++    g_presenter.finished_fresh = true;
++    g_presenter.finishing_time += elapsed;
++    ++g_presenter.finished_count;
++    SDL_CondSignal(g_presenter.done);
++  }
++  SDL_UnlockMutex(g_presenter.mutex);
++  free(scaler.columns); free(scaler.rows); free(scaler.narrowed); free(scaler.output);
++  return 0;
++}
++
 +static bool PresentThread_Show(SDL_Renderer *renderer, SDL_Texture **texture,
-+                               PresentScaler *scaler, const PresentPicture *picture,
-+                               int width, int height) {
-+  if (width <= 0 || height <= 0) return false;
-+  bool resized = scaler->width != width || scaler->height != height;
-+  PresentThread_Scale(scaler, picture, width, height);
-+  if (!*texture || resized) {
++                               SDL_Point *size, const PresentPicture *picture) {
++  const int width = picture->screen_width, height = picture->screen_height;
++  if (!*texture || size->x != width || size->y != height) {
 +    if (*texture) SDL_DestroyTexture(*texture);
 +    *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
 +                                 SDL_TEXTUREACCESS_STREAMING, width, height);
 +    if (!*texture) return false;
++    size->x = width;
++    size->y = height;
 +    snesrecomp_sdl_set_texture_opaque(*texture);
 +  }
-+  SDL_UpdateTexture(*texture, NULL, scaler->output, width * 4);
++  SDL_UpdateTexture(*texture, NULL, picture->screen, width * 4);
 +  SDL_RenderClear(renderer);
 +  SDL_RenderCopy(renderer, *texture, NULL, NULL);
 +  SDL_RenderPresent(renderer);
@@ -224,7 +492,7 @@ index 1c3b3fa..23de609 100644
 +static int PresentThread_Main(void *data) {
 +  SDL_Window *window = data;
 +  SDL_Texture *texture = NULL;
-+  PresentScaler scaler = {0};
++  SDL_Point texture_size = {0, 0};
 +  int width = 0, height = 0;
 +  SDL_Renderer *renderer = snesrecomp_sdl_create_renderer(
 +      window, g_config.output_method == kOutputMethod_SDLSoftware, VSyncInterval());
@@ -240,22 +508,23 @@ index 1c3b3fa..23de609 100644
 +  g_presenter.ready = true;
 +  SDL_CondSignal(g_presenter.started);
 +  while (!g_presenter.failed) {
-+    while (!g_presenter.fresh && !g_presenter.stop)
-+      SDL_CondWait(g_presenter.wake, g_presenter.mutex);
++    while (!g_presenter.finished_fresh && !g_presenter.stop)
++      SDL_CondWait(g_presenter.done, g_presenter.mutex);
 +    if (g_presenter.stop) break;
-+    int picture = g_presenter.waiting;
-+    g_presenter.waiting = g_presenter.showing;
++    const int picture = g_presenter.finished;
++    g_presenter.finished = g_presenter.showing;
 +    g_presenter.showing = picture;
-+    g_presenter.fresh = false;
++    g_presenter.finished_fresh = false;
 +    SDL_UnlockMutex(g_presenter.mutex);
 +    double start = MonotonicSeconds();
-+    bool shown = PresentThread_Show(renderer, &texture, &scaler,
-+                                    &g_presenter.pictures[picture], width, height);
++    bool shown = PresentThread_Show(renderer, &texture, &texture_size,
++                                    &g_presenter.pictures[picture]);
 +    double elapsed = MonotonicSeconds() - start;
-+    if (!snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
-+      width = height = 0;
++    /* Keep the last good size while a window has none. */
++    const bool sized = snesrecomp_sdl_get_render_output_size(renderer, &width, &height) &&
++                       width > 0 && height > 0;
 +    SDL_LockMutex(g_presenter.mutex);
-+    if (width > 0 && height > 0) {
++    if (sized) {
 +      g_presenter.output_width = width;
 +      g_presenter.output_height = height;
 +    }
@@ -263,7 +532,6 @@ index 1c3b3fa..23de609 100644
 +    g_presenter.busy += elapsed;
 +  }
 +  SDL_UnlockMutex(g_presenter.mutex);
-+  free(scaler.columns); free(scaler.rows); free(scaler.narrowed); free(scaler.output);
 +  if (texture) SDL_DestroyTexture(texture);
 +  if (renderer) SDL_DestroyRenderer(renderer);
 +  /* The window may keep a GL context of its own; the game thread frees it. */
@@ -276,27 +544,37 @@ index 1c3b3fa..23de609 100644
 +    SDL_LockMutex(g_presenter.mutex);
 +    g_presenter.stop = true;
 +    SDL_CondSignal(g_presenter.wake);
++    SDL_CondSignal(g_presenter.done);
 +    SDL_UnlockMutex(g_presenter.mutex);
++    if (g_presenter.finisher) SDL_WaitThread(g_presenter.finisher, NULL);
 +    SDL_WaitThread(g_presenter.thread, NULL);
 +    if (g_presenter.shown)
-+      printf("Display: showed %u of %u pictures (%dx%d), %.3f ms each\n", g_presenter.shown,
++      printf("Display: showed %u of %u pictures (%dx%d), %.3f ms each, %.3f to draw and scale\n", g_presenter.shown,
 +             g_presenter.submitted, g_presenter.last_width, g_presenter.last_height,
-+             g_presenter.busy * 1000 / g_presenter.shown);
++             g_presenter.busy * 1000 / g_presenter.shown,
++             g_presenter.finishing_time * 1000 / g_presenter.finished_count);
 +  }
 +  if (g_presenter.wake) SDL_DestroyCond(g_presenter.wake);
++  if (g_presenter.done) SDL_DestroyCond(g_presenter.done);
 +  if (g_presenter.started) SDL_DestroyCond(g_presenter.started);
 +  if (g_presenter.mutex) SDL_DestroyMutex(g_presenter.mutex);
-+  for (int i = 0; i < 3; ++i) free(g_presenter.pictures[i].pixels);
++  for (int i = 0; i < 5; ++i) {
++    free(g_presenter.pictures[i].pixels);
++    free(g_presenter.pictures[i].screen);
++  }
 +  memset(&g_presenter, 0, sizeof(g_presenter));
 +}
 +
 +static bool PresentThread_Init(SDL_Window *window) {
 +  g_presenter.waiting = 1;
-+  g_presenter.showing = 2;
++  g_presenter.finishing = 2;
++  g_presenter.finished = 3;
++  g_presenter.showing = 4;
 +  g_presenter.mutex = SDL_CreateMutex();
 +  g_presenter.wake = SDL_CreateCond();
++  g_presenter.done = SDL_CreateCond();
 +  g_presenter.started = SDL_CreateCond();
-+  if (g_presenter.mutex && g_presenter.wake && g_presenter.started)
++  if (g_presenter.mutex && g_presenter.wake && g_presenter.done && g_presenter.started)
 +    g_presenter.thread = SDL_CreateThread(PresentThread_Main, "present", window);
 +  if (!g_presenter.thread) {
 +    printf("Failed to start the display thread: %s\n", SDL_GetError());
@@ -307,6 +585,10 @@ index 1c3b3fa..23de609 100644
 +  while (!g_presenter.ready) SDL_CondWait(g_presenter.started, g_presenter.mutex);
 +  bool failed = g_presenter.failed;
 +  SDL_UnlockMutex(g_presenter.mutex);
++  if (!failed) {
++    g_presenter.finisher = SDL_CreateThread(PresentThread_Finish, "picture", NULL);
++    failed = !g_presenter.finisher;
++  }
 +  if (failed) PresentThread_Destroy();
 +  return !failed;
 +}
@@ -335,6 +617,7 @@ index 1c3b3fa..23de609 100644
 +  picture->width = g_presenter.last_width = width;
 +  picture->height = g_presenter.last_height = height;
 +  picture->target = g_sdl_present_rect;
++  picture->detached = false;
 +  if (g_config.ignore_aspect_ratio || g_config.wide_view) {
 +    picture->target.x = picture->target.y = 0;
 +    picture->target.w = output_width;
@@ -342,6 +625,20 @@ index 1c3b3fa..23de609 100644
 +  }
 +  *pixels = picture->pixels;
 +  *pitch = width * 4;
++}
++
++static void PresentThread_EndDraw(void);
++static bool PresentThread_Detach(int width, int height) {
++  const int slot = g_presenter.drawing;
++  if (!g_presenter.thread || !g_game->detach_frame ||
++      !g_game->detach_frame((unsigned)slot, g_my_pixels))
++    return false;
++  uint8 *pixels;
++  int pitch;
++  PresentThread_BeginDraw(width, height, &pixels, &pitch);
++  g_presenter.pictures[slot].detached = true;
++  PresentThread_EndDraw();
++  return true;
 +}
 +
 +static void PresentThread_EndDraw(void) {
@@ -411,7 +708,7 @@ index 1c3b3fa..23de609 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4006,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4200,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -419,7 +716,27 @@ index 1c3b3fa..23de609 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5881,6 +6197,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5575,6 +6085,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+ 
+   g_audio_mutex = SDL_CreateMutex();
+   if (!g_audio_mutex) Die("No mutex");
++#if SNESRECOMP_PRESENT_THREAD
++  SoundWorkerInit();
++#endif
+ 
+   if (game->create_spc_player) {
+     g_spc_player = game->create_spc_player();
+@@ -5783,6 +6296,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+   HostObserve(SNES_HOST_SESSION,0,MonotonicSeconds(),0,-1,-1,NULL);
+   double observation_iteration=0, observation_cpu=-1;
+   while (running && !HeadlessCapture_Failed()) {
++#if SNESRECOMP_PRESENT_THREAD
++    SoundWorkerFinish(); /* anything below may use the machine */
++#endif
+     if (HostObservationEnabled()) {
+       double now=MonotonicSeconds(),cpu=ThreadCpuSeconds();
+       if (observation_iteration) HostObserve(SNES_HOST_ITERATION,0,now,
+@@ -5881,6 +6397,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -429,7 +746,7 @@ index 1c3b3fa..23de609 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6247,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6447,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }
@@ -443,3 +760,31 @@ index 1c3b3fa..23de609 100644
      if (!running)
        break;
  #if SNESRECOMP_TRACE
+@@ -6587,6 +7113,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+     superfx_set_host_cost_clock(g_snes && g_snes->cart ? g_snes->cart->superfx : NULL, NULL, 0);
+ #endif
+   }
++#if SNESRECOMP_PRESENT_THREAD
++  SoundWorkerStop();
++#endif
+   lua_bridge_shutdown();
+   HeadlessCapture_Finish();
+   host_report_breadcrumb("exit: %s after %u frames", exit_reason, frameCtr);
+diff --git a/runner/src/desktop/host_main.h b/runner/src/desktop/host_main.h
+index d286324..bbe5b8a 100644
+--- a/runner/src/desktop/host_main.h
++++ b/runner/src/desktop/host_main.h
+@@ -196,6 +196,13 @@ typedef struct SnesDesktopHostGame {
+   /* ── Presenter. All optional; the defaults present the PPU field as is. ── */
+ 
+   /* Decide this frame's dimensions from the window's drawable size. */
++#if SNESRECOMP_PRESENT_THREAD
++  /* Optional. detach_frame hands the completed frame over as picture `slot`
++   * (0-4) without drawing it; another thread then draws it with
++   * draw_detached. False: draw_frame draws this one as usual. */
++  bool (*detach_frame)(unsigned slot, const uint8_t *native_pixels);
++  void (*draw_detached)(unsigned slot, uint8_t *pixels, size_t pitch);
++#endif
+   void (*prepare_frame)(int drawable_w, int drawable_h, int *frame_w, int *frame_h);
+   /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's
+    * 256-wide ARGB output, pitch 256*4. */

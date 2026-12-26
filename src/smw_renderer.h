@@ -38,6 +38,11 @@ bool SmwRendererOwnsLine(const Ppu *ppu);
 /* false: draw pixel by pixel, the reference the fast rows are tested against. */
 void SmwRendererSetFastRows(bool fast);
 void SmwRendererDraw(uint8_t *pixels, size_t pitch, const uint8_t *stock);
+/* Hands the captured picture over, so that another thread can draw it while the
+ * game goes on. A slot must not be drawn while it is filled again. */
+enum { SMW_RENDER_SLOTS = 5 };
+bool SmwRendererDetach(unsigned slot, const uint8_t *stock);
+void SmwRendererDrawDetached(unsigned slot, uint8_t *pixels, size_t pitch);
 /* Call once per captured picture; SetPhase then places a draw between the last two. */
 void SmwRendererCompleteFrame(void);
 void SmwRendererSetPhase(double alpha);

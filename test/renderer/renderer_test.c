@@ -871,6 +871,18 @@ static void fast_rows(void) {
     SmwRendererSetFastRows(true);SmwRendererDraw(surface,width*4,native);
     if(width!=256 || SMW_RENDER_PARALLEL) assert(SmwRendererIsLevelScene());
     assert(!memcmp(surface,reference_surface,bytes));
+#if SMW_RENDER_PARALLEL
+    /* A detached picture must not change with the game that goes on. */
+    assert(SmwRendererDetach(scene%SMW_RENDER_SLOTS,native));
+    assert(!SmwRendererDetach((scene+1)%SMW_RENDER_SLOTS,native));
+    memset(g_ram,0x55,sizeof(g_ram));memset(&test_ppu,0x33,offsetof(Ppu,extraObjects));
+    SmwRendererResetScene();SmwRendererLatchFrame();
+    memset(surface,1,bytes);SmwRendererDraw(surface,width*4,native);
+    assert(!memcmp(surface,reference_surface,bytes));
+    SmwRendererBeginFrame();
+    memset(surface,1,bytes);SmwRendererDrawDetached(scene%SMW_RENDER_SLOTS,surface,width*4);
+    assert(!memcmp(surface,reference_surface,bytes));
+#endif
     if(width!=256) for(size_t i=0;i<bytes;++i) hash=(hash^surface[i])*1099511628211ull;
   }
   if(getenv("RENDERER_TEST_HASH")) printf("picture hash %016llx\n",(unsigned long long)hash);

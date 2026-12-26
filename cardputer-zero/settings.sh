@@ -17,6 +17,9 @@ use_panel() {
         return
     fi
     export SDL_VIDEODRIVER=KMSDRM
+    # Without this SDL keeps one finished picture in a queue, which shows every
+    # button press a picture (21 ms) later.
+    export SDL_VIDEO_DOUBLE_BUFFER="${SDL_VIDEO_DOUBLE_BUFFER:-1}"
     for modes in "${DRM_ROOT:-/sys/class/drm}"/card*-*/modes; do
         if grep -qs '^320x170' "$modes"; then
             connector="$(basename "$(dirname "$modes")")"

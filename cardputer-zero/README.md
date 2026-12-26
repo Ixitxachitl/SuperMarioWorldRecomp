@@ -17,9 +17,12 @@ list in `mods/`: widescreen and co-op, both off.
 - The longest pauses are loading. A real SNES stops for 0.8 to 1 second there;
   this takes 0.5 to 1.6 seconds.
 - The launcher entry and a USB SNES controller work on the device.
-- Levels are drawn on the spare cores, in the original shape or wider. Those
-  timings are older than this. Only tried under QEMU so far: that renderer, the
-  wider view and saving during play.
+- One core runs the game. The others run the sound chip, draw the picture and
+  feed the panel. The timings above are older than this, and it has only been
+  tried under QEMU so far. `SNESRECOMP_SOUND_THREAD=0` and
+  `SNESRECOMP_DRAW_ON_GAME_THREAD=1` turn the first two off for comparison.
+- SDL queues one picture less than usual, which shows a button press about 21 ms
+  sooner. `SDL_VIDEO_DOUBLE_BUFFER=0` restores the queue.
 - **Not done:** `.deb` packaging.
 
 ## Setup
@@ -52,6 +55,8 @@ Unpacking a newer one over it keeps saves, settings and keys.
 - `./play.sh` starts the game.
 - `./install-launcher.sh` adds it to the stock launcher; `remove` undoes that.
 - `./run-test.sh screen` times 3000 frames; add `wide` for the wider view.
+  It only sees the title screen and its demo.
+- `./run-test.sh play` times your own play. Hold Esc to end it.
 
 | Key | Action |
 | --- | --- |

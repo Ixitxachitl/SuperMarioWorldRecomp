@@ -4,13 +4,18 @@
 #   ./run-test.sh               no picture or sound output: game cost alone
 #   ./run-test.sh screen        on the panel, with sound
 #   ./run-test.sh screen wide   the same in real widescreen
+#   ./run-test.sh play          play it yourself; hold Esc to end and see the times
 cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
 cp config.ini config.kept
 view=filled
 case " $* " in *" wide "*) view=wide ;; esac
-if [ "${1:-}" = screen ]; then
+if [ "${1:-}" = play ]; then
+    use_panel
+    configure 1
+    frames=0
+elif [ "${1:-}" = screen ]; then
     use_panel
     configure 1 "$view"
 else
@@ -22,11 +27,19 @@ fi
 mods_off
 
 rm -f timing.csv
-SNESRECOMP_RUN_FRAMES="$frames" SNESRECOMP_FRAME_TIMING="$PWD/timing.csv" \
+# What else is running, and how fast the processor may go while it does.
+cpu=/sys/devices/system/cpu/cpu0/cpufreq
+busy() { awk '/^cpu / { print $2 + $3 + $4 + $7 + $8, $5 + $6 }' /proc/stat; }
+before="$(busy)"; sleep 1; after="$(busy)"
+echo "$before $after" | awk '{ b = $3 - $1; i = $4 - $2; if (b + i) printf "Before the game: %.0f%% of the processor in use\n", 100 * b / (b + i) }'
+[ -r "$cpu/scaling_governor" ] &&
+    echo "Processor speed: $(cat "$cpu/scaling_governor"), up to $(($(cat "$cpu/scaling_max_freq") / 1000)) MHz"
+[ "$frames" = 0 ] || export SNESRECOMP_RUN_FRAMES="$frames"
+SNESRECOMP_FRAME_TIMING="$PWD/timing.csv" \
     ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >run.log 2>&1
 code=$?
-# The test does not change the view the player chose.
-mv config.kept config.ini
+# A test does not change the view the player chose.
+if [ "$frames" = 0 ]; then rm -f config.kept; else mv config.kept config.ini; fi
 if [ ! -s timing.csv ]; then
     echo "The game stopped with code $code and no timings. Last messages:"
     grep -v '^{"snesrecomp' run.log | tail -n 25
