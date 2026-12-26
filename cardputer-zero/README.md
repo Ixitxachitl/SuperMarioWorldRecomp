@@ -81,9 +81,13 @@ The keys, apart from `V`, `H`, `F` and `Esc`, are in `keybinds.ini`.
 A USB controller works without setup. The wider view shows more of a level
 instead of stretching it; the title screen and maps stay in their own shape.
 
-HDMI is shown by a second program, `smw-hdmi`: a window when a desktop runs
-there, else the screen directly. If it stops, its window is closed or the cable
-is pulled, the game goes on with its own panel. The game reads the keyboard
+HDMI is shown by a second program, `smw-hdmi`. Full screen pauses the desktop
+and gives small pictures straight to the display hardware, which enlarges them.
+The desktop comes back, with its programs still open, when the game leaves full
+screen or ends. If the log says pausing is not allowed, run
+`./hdmi-screen.sh allow` once; `forbid` undoes it. Without that, and with `F`, the
+game is a window on the desktop. If the helper stops, its window is closed or the
+cable is pulled, the game goes on with its own panel. The game reads the keyboard
 itself, so it also gets keys typed into other windows.
 The helper stays loaded, so only the first switch takes a moment. With HDMI
 alone, sound moves to the HDMI screen if that says it can play it

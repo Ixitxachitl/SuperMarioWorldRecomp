@@ -53,6 +53,7 @@ echo "$before $after" | awk '{ b = $3 - $1; i = $4 - $2; if (b + i) printf "Duri
 speeds | awk 'NR == FNR { was[$1] = $2; next } { used[$1] = $2 - was[$1]; all += used[$1] }
 END { if (!all) exit; printf "Time at each speed:"; for (f in used) if (used[f]) printf " %d MHz %.0f%%", f / 1000, 100 * used[f] / all; print "" }' speeds.txt -
 rm -f speeds.txt
+sh ./hdmi-screen.sh give >>run.log 2>&1
 sh ./hdmi-sound.sh off >>run.log 2>&1
 echo "Memory before:$memory_before, after:$(memory), pages swapped: $(($(swapped) - swapped_before))"
 throttled="$(vcgencmd get_throttled 2>/dev/null)" && echo "Slowed by heat or power: $throttled (0x0 means never)"

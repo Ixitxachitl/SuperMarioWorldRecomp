@@ -227,24 +227,11 @@ static void frame_done(void *d, struct wl_callback *c, uint32_t t) {
 }
 static const struct wl_callback_listener frame_events = {.done = frame_done};
 
-/* Twice the size first, so that the desktop's smooth enlarging keeps edges. */
-static void enlarge(uint32_t *to, const uint32_t *from, int w, int h, int times) {
-  for (int y = 0; y < h; ++y, from += w) {
-    uint32_t *row = to;
-    if (times == 1) memcpy(row, from, (size_t)w * 4);
-    else for (int x = 0; x < w; ++x) row[2 * x] = row[2 * x + 1] = from[x];
-    to += w * times;
-    if (times == 2) {
-      memcpy(to, row, (size_t)w * 8);
-      to += w * times;
-    }
-  }
-}
 static void draw(SecondScreenShared *s, struct Buffer *to) {
   static Area last;
-  const int w = (int)s->pictures[s->front].width, h = (int)s->pictures[s->front].height;
+  const int w = (int)s->pictures[s->front].width;
   const Area area = FitPicture(s, width, height);
-  enlarge(to->pixels, SecondScreenPixels(s, s->front), w, h, buffer_width / w);
+  EnlargePicture(s, to->pixels, (size_t)buffer_width * 4, buffer_width / w);
   to->busy = true;
   const bool moved = resized || memcmp(&last, &area, sizeof(area));
   if (moved) {
@@ -297,12 +284,22 @@ bool RunOnDesktop(SecondScreenShared *s) {
   }
   printf("HDMI: on the desktop, %dx%d\n", chosen->width, chosen->height);
   uint32_t appearing = 0;
-  bool windowed = false, waiting = false; /* a picture was taken but not drawn */
+  bool windowed = false, direct = true, waiting = false; /* a picture was taken but not drawn */
   unsigned shown = 0;
   struct timespec since, now;
   while (GameWaits(s) && !closed) {
     FollowSound(s);
     const uint32_t wanted = atomic_load(&s->wanted);
+    /* Full screen is better off without the desktop. */
+    if (wanted && direct && !atomic_load(&s->windowed)) {
+      if (window) {
+        close_window();
+        wl_display_flush(display);
+      }
+      direct = RunDirect(s, true);
+      if (!direct) printf("HDMI: using the desktop instead\n");
+      continue;
+    }
     if (!wanted && window) {
       close_window();
       clock_gettime(CLOCK_MONOTONIC, &now);

@@ -32,6 +32,7 @@ if [ "$code" -ne 0 ] && grep -q 'audio device open FAILED' run.log; then
     code=$?
 fi
 # In case the game did not get to it.
+sh ./hdmi-screen.sh give >>run.log 2>&1
 sh ./hdmi-sound.sh off >>run.log 2>&1
 echo "stopped with code $code" >>run.log
 exit "$code"

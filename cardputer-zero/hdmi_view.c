@@ -9,12 +9,13 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static pid_t game;
-bool GameWaits(SecondScreenShared *s) { return !atomic_load(&s->stop) && getppid() == game; }
+static volatile sig_atomic_t told_to_end;
+static void end(int unused) { (void)unused; told_to_end = 1; }
+bool GameWaits(SecondScreenShared *s) { return !told_to_end && !atomic_load(&s->stop) && getppid() == game; }
 bool TakePicture(SecondScreenShared *s) {
   if (!(atomic_load(&s->middle) & kSecondScreenFresh)) return false;
   s->front = atomic_exchange(&s->middle, s->front) & 3;
@@ -32,16 +33,35 @@ Area FitPicture(const SecondScreenShared *s, int width, int height) {
   to.y = (height - to.height) / 2;
   return to;
 }
+void EnlargePicture(const SecondScreenShared *s, void *to, size_t stride, int times) {
+  const int w = (int)s->pictures[s->front].width, h = (int)s->pictures[s->front].height;
+  const uint32_t *from = SecondScreenPixels((SecondScreenShared *)s, s->front);
+  uint32_t line[kSecondScreenMaxWidth * 2]; /* reading back from a screen buffer is slow */
+  uint8_t *row = to;
+  for (int y = 0; y < h; ++y, from += w) {
+    const uint32_t *whole = from;
+    if (times == 2) {
+      for (int x = 0; x < w; ++x) line[2 * x] = line[2 * x + 1] = from[x];
+      whole = line;
+    }
+    for (int i = 0; i < times; ++i, row += stride) memcpy(row, whole, (size_t)w * times * 4);
+  }
+}
+bool OwnFile(const char *name, char *path, size_t size) {
+  const ssize_t length = readlink("/proc/self/exe", path, size - 1);
+  if (length <= 0) return false;
+  path[length] = 0;
+  char *slash = strrchr(path, '/');
+  if (!slash || (size_t)(slash - path) + strlen(name) + 2 > size) return false;
+  strcpy(slash + 1, name);
+  return true;
+}
 static pid_t sound_script;
 static bool sound_here;
 static void start_sound_script(bool here) {
   char program[512], number[16];
-  const ssize_t length = readlink("/proc/self/exe", program, sizeof(program) - 20);
   sound_here = here;
-  if (length <= 0) return;
-  program[length] = 0;
-  char *slash = strrchr(program, '/');
-  strcpy(slash ? slash + 1 : program, "hdmi-sound.sh");
+  if (!OwnFile("hdmi-sound.sh", program, sizeof(program))) return;
   snprintf(number, sizeof(number), "%d", (int)game);
   fflush(stdout);
   sound_script = fork();
@@ -149,7 +169,8 @@ static void show(const SecondScreenShared *s) {
 }
 /* 1: this screen cannot be used. */
 static int run_alone(SecondScreenShared *s) {
-  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1"); /* SIGTERM ends it at once */
+  if (RunDirect(s, false)) return 0;
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
   SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2"); /* the device's own; others if it is missing */
   SDL_LogSetOutputFunction(on_log, NULL);
   if (!(getenv("DISPLAY") && open_with("x11")) && !open_with("KMSDRM")) return 1;
@@ -187,11 +208,14 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc != 2) return fprintf(stderr, "The game starts this program itself: press H there.\n"), 2;
   game = getppid();
+  /* Never end at once: the desktop may have to come back first. */
+  signal(SIGTERM, end);
+  signal(SIGINT, end);
+  signal(SIGHUP, end);
   prctl(PR_SET_PDEATHSIG, SIGTERM);
   SecondScreenShared *s = mmap(NULL, kSecondScreenSize, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
   if (s == MAP_FAILED) return perror("HDMI"), 1;
   if (s->front > 2) return 1;
-  setpriority(PRIO_PROCESS, 0, 5); /* the game and its sound come first */
   const int code = RunOnDesktop(s) ? 0 : run_alone(s);
   if (sound_script > 0) waitpid(sound_script, NULL, 0);
   if (sound_here) start_sound_script(false); /* it goes on by itself */

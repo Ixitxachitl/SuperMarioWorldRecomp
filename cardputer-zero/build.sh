@@ -46,11 +46,11 @@ pack_game() {
     mkdir -p "$pack"
     cp "$out/game/SuperMarioWorldCardputerZero" "$here/run-test.sh" "$here/play.sh" \
         "$here/settings.sh" "$here/keybinds.default.ini" \
-        "$here/install-launcher.sh" "$here/hdmi-sound.sh" "$here/icon.png" "$pack/"
+        "$here/install-launcher.sh" "$here/hdmi-sound.sh" "$here/hdmi-screen.sh" "$here/icon.png" "$pack/"
     # Shows the pictures on an HDMI screen. A small program of its own.
     aarch64-linux-gnu-gcc -mcpu=cortex-a53 -O2 -Wall -Wextra -I"$root/src" \
-        "$here/hdmi_view.c" "$here/hdmi_wayland.c" "$here"/wayland/*.c -o "$pack/smw-hdmi" \
-        $(PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --cflags --libs sdl2 wayland-client)
+        "$here/hdmi_view.c" "$here/hdmi_direct.c" "$here/hdmi_wayland.c" "$here"/wayland/*.c -o "$pack/smw-hdmi" \
+        $(PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --cflags --libs sdl2 wayland-client libdrm)
     aarch64-linux-gnu-strip "$pack/smw-hdmi"
     cp -r "$out/game/assets" "$out/game/mods" "$pack/"
     cp "$1" "$pack/smw.sfc"

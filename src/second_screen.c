@@ -60,17 +60,19 @@ static bool helper_gone(void) {
   helper = 0;
   return true;
 }
-/* Waits a moment for the helper to stop, then ends it. */
-static void stop_helper(void) {
+/* Waits for the helper to stop, then ends it. It may have a desktop to bring
+ * back, but one that hangs must not hold up the game. */
+static void stop_helper(int milliseconds) {
   if (!helper) return;
   atomic_store(&shared->stop, 1);
-  for (int i = 0; i < 100 && !helper_gone(); ++i) usleep(5000);
+  for (int i = 0; i < milliseconds / 5 && !helper_gone(); ++i) usleep(5000);
   if (helper) {
     kill(helper, SIGKILL);
     waitpid(helper, NULL, 0);
     helper = 0;
   }
 }
+static void stop_at_exit(void) { stop_helper(4000); }
 static bool start_helper(void) {
   static bool registered;
   if (!shared) {
@@ -87,7 +89,7 @@ static bool start_helper(void) {
     atomic_store(&shared->middle, 1);
     shared->front = 2;
   }
-  if (!registered) registered = !atexit(stop_helper);
+  if (!registered) registered = !atexit(stop_at_exit);
   atomic_store(&shared->stop, 0);
 
   char program[512];
@@ -140,7 +142,7 @@ static void next_screen(void) {
       return;
     }
     /* The helper stays, hidden, so that only the first time takes a while. */
-    if (helper && atomic_load(&shared->stop)) stop_helper();
+    if (helper && atomic_load(&shared->stop)) stop_helper(300);
     if (helper_gone() && !start_helper()) {
       snes_osd_push("HDMI did not start", 2500);
       return;
@@ -194,7 +196,7 @@ void SecondScreenPoll(void) {
   stuck = shown == last_shown && sent != last_sent ? stuck + 1 : 0;
   last_shown = shown;
   last_sent = sent;
-  const bool gone = helper_gone(), tired = stuck > (showing ? 4 : 20);
+  const bool gone = helper_gone(), tired = stuck > (showing ? 8 : 20);
   if (gone || tired || !connected(connector)) {
     leave_hdmi();
     if (tired) atomic_store(&shared->stop, 1); /* a new one may do better */
