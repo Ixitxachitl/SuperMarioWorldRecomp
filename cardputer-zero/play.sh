@@ -17,6 +17,9 @@ fi
 use_panel >>run.log 2>&1
 configure 1 2>>run.log
 mods_off 2>>run.log
+sh ./hdmi-sound.sh prepare >>run.log 2>&1
+usual="$(sh ./hdmi-sound.sh usual 2>/dev/null)"
+[ -z "$usual" ] || export PULSE_SINK="$usual"
 # The game keeps a log of every run; keep the last few.
 ls -t logs/session-*.log 2>/dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
 

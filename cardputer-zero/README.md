@@ -87,7 +87,9 @@ is pulled, the game goes on with its own panel. The game reads the keyboard
 itself, so it also gets keys typed into other windows.
 The helper stays loaded, so only the first switch takes a moment. With HDMI
 alone, sound moves to the HDMI screen if that says it can play it
-(`hdmi-sound.sh`); otherwise it stays on the device.
+(`hdmi-sound.sh`); otherwise it stays on the device. Have the screen on when
+the game starts: if the sound system found no HDMI output, the game makes it look
+again then, by restarting `wireplumber` once per boot.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.

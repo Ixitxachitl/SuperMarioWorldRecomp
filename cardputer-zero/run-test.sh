@@ -25,6 +25,9 @@ else
     configure 0 "$view"
 fi
 mods_off
+[ "${SDL_AUDIODRIVER:-}" = dummy ] || sh ./hdmi-sound.sh prepare
+usual="$(sh ./hdmi-sound.sh usual 2>/dev/null)"
+[ -z "$usual" ] || export PULSE_SINK="$usual"
 
 rm -f timing.csv
 # What else is running, and how fast the processor may go while it does.
