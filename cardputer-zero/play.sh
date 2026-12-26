@@ -1,9 +1,31 @@
 #!/bin/sh
 # Starts the game on the CardputerZero. The launcher entry runs this.
 cd "$(dirname "$0")" || exit 1
-. ./settings.sh
-configure 1
-widescreen false
+
+# The launcher may run as a system service, whose programs are not told where
+# the user's sound server is.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+{
+    echo "user $(id -un), groups $(id -Gn)"
+    echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-} SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-}" \
+        "DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
+} >run.log 2>&1
+
+. ./settings.sh 2>>run.log
+configure 1 2>>run.log
+widescreen false 2>>run.log
 # The game keeps a log of every run; keep the last few.
 ls -t logs/session-*.log 2>/dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
-exec ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >run.log 2>&1
+
+./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >>run.log 2>&1
+code=$?
+# The game stops when it cannot open sound. Play without it instead.
+if [ "$code" -ne 0 ] && grep -q 'audio device open FAILED' run.log; then
+    echo "Starting again without sound" >>run.log
+    SDL_AUDIODRIVER=dummy ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >>run.log 2>&1
+    code=$?
+fi
+echo "stopped with code $code" >>run.log
+exit "$code"
