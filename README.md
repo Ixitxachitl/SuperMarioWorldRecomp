@@ -1,5 +1,13 @@
 # Super Mario World
 
+> **This fork runs on the M5Stack CardputerZero.** It plays on the built-in
+> screen or over HDMI, with the keyboard or a USB SNES controller. You build it
+> on your own PC from your own US ROM; no ROM or game code is included here.
+> See the **[CardputerZero build steps](cardputer-zero/README.md)**.
+>
+> The rest of this page is from the original project,
+> [mstan/SuperMarioWorldRecomp](https://github.com/mstan/SuperMarioWorldRecomp).
+
 Native Super Mario World with adaptive widescreen, native simultaneous co-op,
 MSU-1 music, Gameplay Diagnostics and the optional Captain Falcon controller.
 The engine owns building, the launcher and release packaging.

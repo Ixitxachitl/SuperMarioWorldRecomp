@@ -31,6 +31,8 @@ list in `mods/`: widescreen and co-op, both off.
 
 On 64-bit Ubuntu 24.04, including WSL on Windows:
 
+    git clone --recursive https://github.com/Ixitxachitl/SuperMarioWorldRecomp ~/smw
+    cd ~/smw
     cardputer-zero/setup-ubuntu.sh
 
 It adds the ARM64 package server to apt and installs the cross-compiler, Rust and
