@@ -70,12 +70,20 @@ Unpacking a newer one over it keeps saves, settings and keys.
 | `Q` / `E` | L / R |
 | `Enter` / `Space` | Start / Select |
 | `V` | Next view: filled, wider level view, original shape |
+| `H` | Next screen: HDMI, both, built-in |
+| `F` | HDMI: window or full screen |
 | `Esc` held for 1 second | Quit |
 
-The keys, apart from `V` and `Esc`, are in `keybinds.ini`.
+The keys, apart from `V`, `H`, `F` and `Esc`, are in `keybinds.ini`.
 
 A USB controller works without setup. The wider view shows more of a level
 instead of stretching it; the title screen and maps stay in their own shape.
+
+HDMI is shown by a second program, `smw-hdmi`: a window when a desktop runs
+there, else the screen directly. If it stops, its window is closed or the cable
+is pulled, the game goes on with its own panel. The game reads the keyboard
+itself, so it also gets keys typed into other windows. Only tried on a PC so far. Sound
+goes wherever the system sends it.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.

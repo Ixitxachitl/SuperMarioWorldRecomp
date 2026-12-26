@@ -1,0 +1,161 @@
+/* smw-hdmi: shows the game's pictures on another screen. The game starts it and
+ * passes the shared memory of src/second_screen.h as a file descriptor. */
+#define _GNU_SOURCE
+#include "second_screen.h"
+#include <SDL.h>
+#include <dirent.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+
+static SDL_Window *window;
+static SDL_Renderer *renderer;
+static SDL_Texture *picture, *enlarged;
+static int picture_width, picture_height;
+static int window_width, window_height;
+enum { kEnlarge = 3 };
+
+/* A service or an SSH login is not told about the desktop. Its socket is there
+ * all the same. */
+static void find_desktop(void) {
+  const char *runtime = getenv("XDG_RUNTIME_DIR");
+  if (getenv("WAYLAND_DISPLAY") || !runtime) return;
+  DIR *d = opendir(runtime);
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d)))
+    if (!strncmp(e->d_name, "wayland-", 8) && !strstr(e->d_name, ".lock")) {
+      setenv("WAYLAND_DISPLAY", e->d_name, 1);
+      break;
+    }
+  closedir(d);
+}
+static bool open_with(const char *driver, bool windowed) {
+  if (SDL_VideoInit(driver)) {
+    printf("HDMI: %s: %s\n", driver, SDL_GetError());
+    return false;
+  }
+  /* The largest screen: the panel may be one of the desktop's. */
+  int chosen = -1, most = 0;
+  SDL_Rect area = {0, 0, 0, 0};
+  for (int i = 0; i < SDL_GetNumVideoDisplays(); ++i) {
+    SDL_Rect r;
+    if (!SDL_GetDisplayBounds(i, &r) && r.w * r.h > most) { chosen = i; most = r.w * r.h; area = r; }
+  }
+  /* Half the screen's height, in the wide view's shape. */
+  window_height = area.h / 2;
+  window_width = window_height * 32 / 17;
+  if (chosen >= 0 && !(area.w == 320 && area.h == 170))
+    window = SDL_CreateWindow("Super Mario World", SDL_WINDOWPOS_CENTERED_DISPLAY(chosen),
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(chosen), window_width, window_height,
+                              SDL_WINDOW_RESIZABLE | (windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
+  if (window) {
+    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  }
+  if (!renderer) {
+    printf("HDMI: %s: %s\n", driver, chosen < 0 ? "no screen" : window ? SDL_GetError() : "no usable screen");
+    if (window) SDL_DestroyWindow(window);
+    window = NULL;
+    SDL_VideoQuit();
+    return false;
+  }
+  SDL_RendererInfo info;
+  SDL_GetRendererInfo(renderer, &info);
+  printf("HDMI: %s, %s, %dx%d\n", driver, info.name, area.w, area.h);
+  SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
+  SDL_DisableScreenSaver();
+  return true;
+}
+static bool take_picture(SecondScreenShared *s) {
+  if (!(atomic_load(&s->middle) & kSecondScreenFresh)) return false;
+  s->front = atomic_exchange(&s->middle, s->front) & 3;
+  const int width = (int)s->pictures[s->front].width, height = (int)s->pictures[s->front].height;
+  if (width <= 0 || height <= 0 || width > kSecondScreenMaxWidth || height > kSecondScreenMaxHeight)
+    return false;
+  if (!picture || picture_width != width || picture_height != height) {
+    if (picture) SDL_DestroyTexture(picture);
+    if (enlarged) SDL_DestroyTexture(enlarged);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+    picture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
+    SDL_RendererInfo info;
+    /* Whole pixels first, then the odd rest smoothly: sharp but even. */
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    enlarged = !SDL_GetRendererInfo(renderer, &info) && (info.flags & SDL_RENDERER_ACCELERATED) &&
+        (info.flags & SDL_RENDERER_TARGETTEXTURE)
+        ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
+                            width * kEnlarge, height * kEnlarge) : NULL;
+    if (!picture) return false;
+    SDL_SetTextureBlendMode(picture, SDL_BLENDMODE_NONE);
+    if (enlarged) SDL_SetTextureBlendMode(enlarged, SDL_BLENDMODE_NONE);
+    picture_width = width;
+    picture_height = height;
+  }
+  SDL_UpdateTexture(picture, NULL, SecondScreenPixels(s, s->front), width * 4);
+  return true;
+}
+static void show(const SecondScreenShared *s) {
+  int width, height;
+  if (!picture || SDL_GetRendererOutputSize(renderer, &width, &height)) return;
+  const double aspect_width = s->pictures[s->front].aspect_width;
+  const double aspect_height = s->pictures[s->front].aspect_height;
+  const double shape = aspect_width > 0 && aspect_height > 0 ? aspect_width / aspect_height : 4.0 / 3;
+  SDL_Rect to = {0, 0, width, height};
+  if (width > height * shape) to.w = (int)(height * shape + 0.5);
+  else to.h = (int)(width / shape + 0.5);
+  to.x = (width - to.w) / 2;
+  to.y = (height - to.h) / 2;
+  SDL_Texture *from = picture;
+  if (enlarged && !SDL_SetRenderTarget(renderer, enlarged)) {
+    SDL_RenderCopy(renderer, picture, NULL, NULL);
+    SDL_SetRenderTarget(renderer, NULL);
+    from = enlarged;
+  }
+  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+  SDL_RenderClear(renderer);
+  SDL_RenderCopy(renderer, from, NULL, &to);
+  SDL_RenderPresent(renderer);
+}
+int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  if (argc != 2) return fprintf(stderr, "The game starts this program itself: press H there.\n"), 2;
+  const pid_t game = getppid();
+  prctl(PR_SET_PDEATHSIG, SIGTERM);
+  SecondScreenShared *s = mmap(NULL, kSecondScreenSize, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
+  if (s == MAP_FAILED) return perror("HDMI"), 1;
+  if (s->front > 2) return 1;
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1"); /* SIGTERM ends it at once */
+  SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2"); /* the device's own; others if it is missing */
+  find_desktop();
+  bool windowed = atomic_load(&s->windowed);
+  if (!(getenv("WAYLAND_DISPLAY") && open_with("wayland", windowed)) &&
+      !(getenv("DISPLAY") && open_with("x11", windowed)) && !open_with("KMSDRM", false)) return 1;
+  bool shown = false;
+  while (!atomic_load(&s->stop) && getppid() == game) {
+    SDL_Event event;
+    bool redraw = false, quit = false;
+    while (SDL_PollEvent(&event)) {
+      if (event.type == SDL_QUIT) quit = true;
+      if (event.type == SDL_WINDOWEVENT) redraw = true;
+    }
+    if (quit) break;
+    if (windowed != (bool)atomic_load(&s->windowed)) {
+      windowed = !windowed;
+      SDL_SetWindowFullscreen(window, windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+      if (windowed) SDL_SetWindowSize(window, window_width, window_height);
+      SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
+      redraw = true;
+    }
+    if (take_picture(s) || (redraw && shown)) {
+      show(s);
+      atomic_fetch_add(&s->shown, 1);
+      if (!shown) { shown = true; atomic_store(&s->state, kSecondScreen_Showing); }
+    } else SDL_Delay(1);
+  }
+  SDL_Quit();
+  return 0;
+}

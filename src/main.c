@@ -11,6 +11,9 @@
 #include "snes/snes.h"
 #include "smw_renderer.h"
 #include "smw_replay.h"
+#if SNESRECOMP_PRESENT_THREAD
+#include "second_screen.h"
+#endif
 #include "smw_spc_player.h"
 #include "mods/coop/coop_runtime.h"
 #include "mods/coop/coop_storage.h"
@@ -158,6 +161,9 @@ static bool detach(unsigned slot,const uint8_t *stock) {
 }
 #endif
 static void after(const SnesDesktopHostFrameStats *stats) {
+#if SNESRECOMP_PRESENT_THREAD
+  SecondScreenPoll();
+#endif
   (void)stats; /* The shared replay host reports audio once per real frame. */
 #if SNESRECOMP_ENABLE_LUA
   smw_fire_stream_tick();
@@ -210,6 +216,7 @@ int main(int argc,char **argv) {
     .prepare_frame=prepare,.begin_sim_frame=begin_raster,.end_sim_frame=end_raster,
 #if SNESRECOMP_PRESENT_THREAD
     .detach_frame=detach,.draw_detached=SmwRendererDrawDetached,
+    .picture_finished=SecondScreenPicture,.key_pressed=SecondScreenKey,
 #endif
     .draw_frame=draw,.presentation_hz=presentation,.window_base_width=base_width,.compute_viewport=viewport,
     .after_run_frame=after,

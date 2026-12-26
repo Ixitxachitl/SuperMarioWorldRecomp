@@ -106,7 +106,7 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..d980196 100644
+index 1c3b3fa..1c3c70d 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
@@ -361,7 +361,7 @@ index 1c3b3fa..d980196 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3840,406 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3840,418 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -490,6 +490,7 @@ index 1c3b3fa..d980196 100644
 +static int PresentThread_Finish(void *unused) {
 +  (void)unused;
 +  PresentScaler scaler = {0};
++  bool was_dark = false;
 +  LowerThreadPriority();
 +  SDL_LockMutex(g_presenter.mutex);
 +  for (;;) {
@@ -506,7 +507,15 @@ index 1c3b3fa..d980196 100644
 +    PresentPicture *picture = &g_presenter.pictures[index];
 +    if (picture->detached)
 +      g_game->draw_detached((unsigned)index, picture->pixels, (size_t)picture->width * 4);
-+    PresentThread_Scale(&scaler, picture, width, height);
++    const bool dark = g_game->picture_finished &&
++        !g_game->picture_finished(picture->pixels, picture->width, picture->height,
++                                  picture->target.w, picture->target.h);
++    if (dark && was_dark) { /* nothing new to show */
++      SDL_LockMutex(g_presenter.mutex);
++      continue;
++    }
++    was_dark = dark;
++    if (!dark) PresentThread_Scale(&scaler, picture, width, height);
 +    const size_t size = (size_t)width * height * 4;
 +    if (picture->screen_width != width || picture->screen_height != height) {
 +      free(picture->screen);
@@ -515,7 +524,8 @@ index 1c3b3fa..d980196 100644
 +      picture->screen_width = width;
 +      picture->screen_height = height;
 +    }
-+    memcpy(picture->screen, scaler.output, size);
++    if (dark) memset(picture->screen, 0, size);
++    else memcpy(picture->screen, scaler.output, size);
 +    double elapsed = MonotonicSeconds() - start;
 +    SDL_LockMutex(g_presenter.mutex);
 +    g_presenter.finishing = g_presenter.finished;
@@ -735,6 +745,8 @@ index 1c3b3fa..d980196 100644
 +    g_config.ignore_aspect_ratio = !filled && !g_config.wide_view;
 +    g_config.wide_view = filled;
 +    g_config_dirty = true;
++  } else if (down && !event->key.repeat && g_game->key_pressed) {
++    g_game->key_pressed(event->key.keysym.sym);
 +  }
 +}
 +static bool HandheldQuitHeld(void) {
@@ -768,7 +780,7 @@ index 1c3b3fa..d980196 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4248,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4260,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -776,7 +788,7 @@ index 1c3b3fa..d980196 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5575,6 +6133,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5575,6 +6145,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
  
    g_audio_mutex = SDL_CreateMutex();
    if (!g_audio_mutex) Die("No mutex");
@@ -786,7 +798,7 @@ index 1c3b3fa..d980196 100644
  
    if (game->create_spc_player) {
      g_spc_player = game->create_spc_player();
-@@ -5783,6 +6344,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5783,6 +6356,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
    HostObserve(SNES_HOST_SESSION,0,MonotonicSeconds(),0,-1,-1,NULL);
    double observation_iteration=0, observation_cpu=-1;
    while (running && !HeadlessCapture_Failed()) {
@@ -796,7 +808,7 @@ index 1c3b3fa..d980196 100644
      if (HostObservationEnabled()) {
        double now=MonotonicSeconds(),cpu=ThreadCpuSeconds();
        if (observation_iteration) HostObserve(SNES_HOST_ITERATION,0,now,
-@@ -5881,6 +6445,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5881,6 +6457,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -806,7 +818,7 @@ index 1c3b3fa..d980196 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6495,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6507,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }
@@ -820,7 +832,7 @@ index 1c3b3fa..d980196 100644
      if (!running)
        break;
  #if SNESRECOMP_TRACE
-@@ -6587,6 +7161,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -6587,6 +7173,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
      superfx_set_host_cost_clock(g_snes && g_snes->cart ? g_snes->cart->superfx : NULL, NULL, 0);
  #endif
    }
@@ -835,10 +847,10 @@ index 1c3b3fa..d980196 100644
    HeadlessCapture_Finish();
    host_report_breadcrumb("exit: %s after %u frames", exit_reason, frameCtr);
 diff --git a/runner/src/desktop/host_main.h b/runner/src/desktop/host_main.h
-index d286324..bbe5b8a 100644
+index d286324..8194e3d 100644
 --- a/runner/src/desktop/host_main.h
 +++ b/runner/src/desktop/host_main.h
-@@ -196,6 +196,13 @@ typedef struct SnesDesktopHostGame {
+@@ -196,6 +196,18 @@ typedef struct SnesDesktopHostGame {
    /* ── Presenter. All optional; the defaults present the PPU field as is. ── */
  
    /* Decide this frame's dimensions from the window's drawable size. */
@@ -848,6 +860,11 @@ index d286324..bbe5b8a 100644
 +   * draw_detached. False: draw_frame draws this one as usual. */
 +  bool (*detach_frame)(unsigned slot, const uint8_t *native_pixels);
 +  void (*draw_detached)(unsigned slot, uint8_t *pixels, size_t pitch);
++  /* Optional, on the drawing thread: every finished picture before it is
++   * scaled, with the shape it is shown in. False leaves the display dark. */
++  bool (*picture_finished)(const uint8_t *pixels, int width, int height,
++                           int aspect_width, int aspect_height);
++  void (*key_pressed)(int sdl_key); /* Optional: keys the host has no use for. */
 +#endif
    void (*prepare_frame)(int drawable_w, int drawable_h, int *frame_w, int *frame_h);
    /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's

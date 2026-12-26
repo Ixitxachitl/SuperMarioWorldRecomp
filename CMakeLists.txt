@@ -58,6 +58,7 @@ if(SNESRECOMP_SELECTED_EXECUTABLE STREQUAL "SuperMarioWorldCardputerZero")
     add_compile_definitions(SNESRECOMP_PRESENT_THREAD=1)
     # Its spare cores draw the levels, which also pays for the wide view.
     list(APPEND SMW_DEFINITIONS SMW_RENDER_PARALLEL=1)
+    list(APPEND SMW_TITLE_SOURCES src/second_screen.c)
     set(SMW_METADATA "${CMAKE_CURRENT_SOURCE_DIR}/title-cardputer-zero.json")
 endif()
 snesrecomp_add_game(${SMW_TARGET} TIER2 METADATA "${SMW_METADATA}"
