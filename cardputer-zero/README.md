@@ -11,15 +11,15 @@ list in `mods/`: widescreen and co-op, both off.
 
 - All ROM-independent code compiles for ARM64. The only symbols missing at link
   time are the ones generated from the ROM.
-- The game runs on a real device's panel at about 59 fps outside loading, with
-  half the frames under 13.3 ms. The panel takes about 21 ms for a picture, so
-  it shows roughly 47 of them a second; the game does not wait for it.
+- On a real device, played in the wider view, the game runs at 98% of full speed
+  including loading, with half the frames under 5.3 ms of work. The panel takes
+  about 21 ms for a picture; it showed about 38 a second. The game does not wait
+  for it.
 - The longest pauses are loading. A real SNES stops for 0.8 to 1 second there;
   this takes 0.5 to 1.6 seconds.
 - The launcher entry and a USB SNES controller work on the device.
 - One core runs the game. The others run the sound chip, draw the picture and
-  feed the panel. The timings above are older than this, and it has only been
-  tried under QEMU so far. `SNESRECOMP_SOUND_THREAD=0` and
+  feed the panel. `SNESRECOMP_SOUND_THREAD=0` and
   `SNESRECOMP_DRAW_ON_GAME_THREAD=1` turn the first two off for comparison.
 - Drawing runs at a lower priority than the game and its sound, on two threads.
   When the processor is busy, pictures are skipped before sound is.
