@@ -235,46 +235,64 @@ bool RunDirect(SecondScreenShared *s, bool desktop) {
   visible = pending = -1;
   if (desktop && !screen_script("take")) return false;
   bool good = open_card() && find_screen();
+  /* Pictures do not arrive evenly. Two in one refresh are shown one after the
+   * other, rather than skipping one: `ready` is drawn, the next waits with the
+   * game. That is a refresh late, so when it lasts, one is skipped after all. */
+  int ready = -1, behind = 0;
   bool waiting = false, first = true, announced = false;
-  unsigned shown = 0;
+  unsigned shown = 0, skipped = 0;
+  uint32_t last_number = 0;
   struct timespec since, now;
   clock_gettime(CLOCK_MONOTONIC, &since);
   if (good) printf("HDMI: directly, %dx%d at %d\n", mode.hdisplay, mode.vdisplay, mode.vrefresh);
-  Area last = {0, 0, 0, 0};
+  Area area = {0, 0, 0, 0}, last = area;
   while (good && GameWaits(s) && atomic_load(&s->wanted) == started && !atomic_load(&s->windowed)) {
     FollowSound(s);
-    if (pending < 0) {
-      if (visible >= 0 && !announced) {
-        announced = true;
-        atomic_store(&s->showing, started);
+    if (ready < 0 && !waiting) waiting = TakePicture(s);
+    const int w = (int)s->pictures[s->front].width, h = (int)s->pictures[s->front].height;
+    if (waiting && (w <= 0 || h <= 0 || w > kSecondScreenMaxWidth || h > kSecondScreenMaxHeight)) waiting = false;
+    if (waiting) {
+      const int times = w <= kSecondScreenMaxWidth / 2 ? 2 : 1;
+      const bool fits = frame_width == w * times && frame_height == h * times;
+      if (!fits && pending < 0) {
+        good = first = make_frames(w * times, h * times);
+        if (!good) break;
       }
-      waiting |= TakePicture(s);
-      const int w = (int)s->pictures[s->front].width, h = (int)s->pictures[s->front].height;
-      if (waiting && w > 0 && h > 0 && w <= kSecondScreenMaxWidth && h <= kSecondScreenMaxHeight) {
-        const int times = w <= kSecondScreenMaxWidth / 2 ? 2 : 1;
-        if (frame_width != w * times || frame_height != h * times) {
-          good = make_frames(w * times, h * times);
-          first = true;
-          if (!good) break;
-        }
-        const Area area = FitPicture(s, mode.hdisplay, mode.vdisplay);
-        first |= memcmp(&area, &last, sizeof(area)) != 0;
-        const int index = visible == 0 ? 1 : 0;
-        EnlargePicture(s, frames[index].pixels, frames[index].stride, times);
-        if (!(good = present(index, area, first))) break;
-        last = area;
-        first = waiting = false;
-        ++shown;
-        atomic_fetch_add(&s->shown, 1);
+      if (fits || pending < 0) {
+        for (int i = 0; i < 3 && ready < 0; ++i) if (i != visible && i != pending) ready = i;
+        EnlargePicture(s, frames[ready].pixels, frames[ready].stride, times);
+        area = FitPicture(s, mode.hdisplay, mode.vdisplay);
+        const uint32_t number = s->pictures[s->front].number;
+        if (shown) skipped += number - last_number - 1;
+        last_number = number;
+        waiting = false;
       }
     }
-    if (pending >= 0) listen(20);
+    if (pending < 0 && ready >= 0) {
+      first |= memcmp(&area, &last, sizeof(area)) != 0;
+      if (!(good = present(ready, area, first))) break;
+      last = area;
+      first = false;
+      ready = -1;
+      ++shown;
+      atomic_fetch_add(&s->shown, 1);
+      behind = atomic_load(&s->middle) & kSecondScreenFresh ? behind + 1 : 0;
+      if (behind > 15) {
+        TakePicture(s);
+        behind = 0;
+      }
+    }
+    if (pending >= 0) listen(2);
     else usleep(1000);
+    if (visible >= 0 && !announced) {
+      announced = true;
+      atomic_store(&s->showing, started);
+    }
   }
   close_card();
   if (desktop) screen_script("give");
   clock_gettime(CLOCK_MONOTONIC, &now);
   const double seconds = now.tv_sec - since.tv_sec + (now.tv_nsec - since.tv_nsec) / 1e9;
-  if (shown) printf("HDMI: %u pictures, %.1f a second\n", shown, shown / (seconds > 0 ? seconds : 1));
+  if (shown) printf("HDMI: %u pictures, %.1f a second, %u skipped\n", shown, shown / (seconds > 0 ? seconds : 1), skipped);
   return good;
 }

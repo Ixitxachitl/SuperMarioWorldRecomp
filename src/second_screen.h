@@ -27,7 +27,7 @@ typedef struct SecondScreenShared {
   _Atomic uint32_t sent, shown; /* count pictures, so that a stuck screen is noticed */
   uint32_t back;  /* the game's */
   uint32_t front; /* the helper's; a later helper goes on with it */
-  struct { uint32_t width, height, aspect_width, aspect_height; } pictures[3];
+  struct { uint32_t width, height, aspect_width, aspect_height, number; } pictures[3];
 } SecondScreenShared;
 static inline uint32_t *SecondScreenPixels(SecondScreenShared *s, uint32_t buffer) {
   return (uint32_t *)((uint8_t *)s + kSecondScreenHeader + (size_t)buffer * kSecondScreenBuffer);

@@ -213,6 +213,7 @@ bool SecondScreenPicture(const uint8_t *pixels, int width, int height,
     shared->pictures[buffer].height = height;
     shared->pictures[buffer].aspect_width = aspect_width;
     shared->pictures[buffer].aspect_height = aspect_height;
+    shared->pictures[buffer].number = atomic_load(&shared->sent);
     shared->back = atomic_exchange(&shared->middle, buffer | kSecondScreenFresh) & 3;
     atomic_fetch_add(&shared->sent, 1);
   }

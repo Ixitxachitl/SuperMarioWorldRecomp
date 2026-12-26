@@ -84,7 +84,8 @@ instead of stretching it; the title screen and maps stay in their own shape.
 HDMI is shown by a second program, `smw-hdmi`. Full screen pauses the desktop
 and gives small pictures straight to the display hardware, which enlarges them.
 The desktop comes back, with its programs still open, when the game leaves full
-screen or ends. If the log says pausing is not allowed, run
+screen or ends, and its taskbar is started again, because it can stay away
+otherwise. If the log says pausing is not allowed, run
 `./hdmi-screen.sh allow` once; `forbid` undoes it. Without that, and with `F`, the
 game is a window on the desktop. If the helper stops, its window is closed or the
 cable is pulled, the game goes on with its own panel. The game reads the keyboard
