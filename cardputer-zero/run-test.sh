@@ -4,7 +4,8 @@
 #   ./run-test.sh               no picture or sound output: game cost alone
 #   ./run-test.sh screen        on the panel, with sound
 #   ./run-test.sh screen wide   the same in real widescreen
-#   ./run-test.sh play          play it yourself; hold Esc to end and see the times
+#   ./run-test.sh play          play it yourself; hold Esc to end and see the times,
+#                               and what code the slow frames ran
 #   ./run-test.sh record        the same, and list the code that was not converted,
 #                               to build a hack again with it
 #   ./run-test.sh profile       like the first, and list what a hack's time goes to
@@ -12,7 +13,7 @@ cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
 rm -f profile.txt
-[ "${1:-}" != profile ] || export SMW_PROFILE="$PWD/profile.txt"
+case "${1:-}" in profile | play | record) export SMW_PROFILE="$PWD/profile.txt" ;; esac
 cp config.ini config.kept
 view=filled
 case " $* " in *" wide "*) view=wide ;; esac
@@ -105,14 +106,29 @@ END {
 }'
 rm -f work.txt
 if [ -s profile.txt ]; then
-    echo "Where the game thread's time went:"
-    { gzip -dc functions.gz; awk '{ s = $1; while (length(s) < 16) s = "0" s; print s, "?" }' profile.txt; } |
-        LC_ALL=C sort -s -k1,1 | awk '
+    # A line every 2 ms of the game thread's work: "place caller frame address".
+    # A slow frame has more of them than fit in its time.
+    awk 'NR == FNR { lines[$3]++; next } lines[$3] >= 9' profile.txt profile.txt >slow.txt
+    awk '{ if (!seen[$3]++) frames++; if ($4 != "000000") old++ }
+    END { if (NR) printf "Slow frames by the processor'"'"'s own time: %d, of that %.0f%% in code that is not converted\n", frames, 100 * old / NR }' slow.txt
+    awk '$4 != "000000" { place[substr($4, 1, 5)]++ }
+    END { for (p in place) printf "  %5.1f%% game code at $%s0\n", 100 * place[p] / NR, p }' slow.txt | sort -rn | head -n 16
+    names() { # FILE LINES
+        { gzip -dc functions.gz; awk '{ s = $1; while (length(s) < 16) s = "0" s; print s, "?" }' "$1"; } |
+            LC_ALL=C sort -s -k1,1 | awk '
 $2 != "?" { name = $2; next }
 length($1) == 16 && $1 >= "0000000010000000" { name = "(outside the game: system libraries)" }
 { n++; hits[name]++; if (name ~ /_[0-9A-F]{6}_M[01]X[01]/) converted++ }
 END {
-    printf "  %5.1f%% converted code itself\n", 100 * converted / n
+    if (n) printf "  %5.1f%% converted code itself\n", 100 * converted / n
     for (name in hits) printf "  %5.1f%% %s\n", 100 * hits[name] / n, name
-}' | sort -rn | head -n "${LINES_SHOWN:-45}"
+}' | sort -rn | head -n "$2"
+    }
+    echo "Where the time of slow frames went:"
+    names slow.txt 16
+    if [ "${1:-}" = profile ]; then
+        echo "Where the game thread's time went:"
+        names profile.txt "${LINES_SHOWN:-45}"
+    fi
+    rm -f slow.txt
 fi

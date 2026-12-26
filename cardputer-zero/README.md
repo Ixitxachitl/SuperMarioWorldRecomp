@@ -60,7 +60,7 @@ Unpacking a newer one over it keeps saves, settings and keys.
 - `./install-launcher.sh` adds it to the stock launcher; `remove` undoes that.
 - `./run-test.sh screen` times 3000 frames; add `wide` for the wider view.
   It only sees the title screen and its demo.
-- `./run-test.sh play` times your own play. Hold Esc to end it.
+- `./run-test.sh play` times your own play. Hold Esc to end it. It also lists what the slow frames spent their time on.
 
 | Key | Action |
 | --- | --- |

@@ -27,6 +27,7 @@ static const RtlGameInfo game_info = {
 static void after(const SnesDesktopHostFrameStats *stats) {
   (void)stats;
   SecondScreenPoll();
+  profile_frame();
 }
 /* The game thread only hands over what happened to the picture during a frame.
  * The display thread draws it: slots 0 to 4 are its pictures, 5 is for menus. */
