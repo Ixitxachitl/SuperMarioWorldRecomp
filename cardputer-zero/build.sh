@@ -11,16 +11,23 @@ out="$here/build"
 jobs="${JOBS:-$(nproc)}"
 
 # The engine is a submodule of another project, so changes to it live here.
+# A copy of what was applied is kept, to take it back when a patch changes.
 patch_engine() {
-    local patch
-    for patch in "$here"/patches/*.patch; do
-        if git -C "$root/snesrecomp" apply --check "$patch" 2>/dev/null; then
-            git -C "$root/snesrecomp" apply "$patch"
-        elif ! git -C "$root/snesrecomp" apply --check --reverse "$patch"; then
-            echo "$(basename "$patch") does not fit the engine in snesrecomp/." >&2
-            exit 1
-        fi
-    done
+    local engine="$root/snesrecomp" patch="$here/patches/present-thread.patch"
+    local applied="$out/applied.patch"
+    mkdir -p "$out"
+    if [ -f "$applied" ] && ! cmp -s "$applied" "$patch" &&
+        git -C "$engine" apply --check --reverse "$applied" 2>/dev/null; then
+        git -C "$engine" apply --reverse "$applied"
+    fi
+    if git -C "$engine" apply --check "$patch" 2>/dev/null; then
+        git -C "$engine" apply "$patch"
+    elif ! git -C "$engine" apply --check --reverse "$patch" 2>/dev/null; then
+        echo "The engine in snesrecomp/ has other changes, so the patch does not fit." >&2
+        echo "To drop those changes: git -C snesrecomp checkout -- runner" >&2
+        exit 1
+    fi
+    cp "$patch" "$applied"
 }
 
 build_game() {
