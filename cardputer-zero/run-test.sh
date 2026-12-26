@@ -1,39 +1,23 @@
 #!/bin/sh
 # Runs on the CardputerZero. Lets the game run by itself and prints how long
 # each frame takes.
-#   ./run-test.sh          no picture or sound output: game cost alone
-#   ./run-test.sh screen   on the panel, with sound
+#   ./run-test.sh               no picture or sound output: game cost alone
+#   ./run-test.sh screen        on the panel, with sound
+#   ./run-test.sh screen wide   the same in real widescreen
 cd "$(dirname "$0")" || exit 1
+. ./settings.sh
 frames="${FRAMES:-3000}"
-fullscreen=1
-if [ "${1:-}" != screen ]; then
+if [ "${1:-}" = screen ]; then
+    configure 1
+else
     export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
     # The dummy driver's "screen" is a large monitor. A window keeps the
     # panel's own 320x170.
-    fullscreen=0
+    configure 0
 fi
-
-# The game rewrites config.ini when it runs, so set these every time. Rewind
-# is off because it saves a snapshot every few frames.
-awk -v full="$fullscreen" '
-function rewind() { print "[Rewind]"; print "Enabled = 0" }
-/^\[/ {
-    section = $0
-    if (section == "[Rewind]") { rewind(); seen = 1; next }
-    print
-    if (section == "[Graphics]") {
-        print "WindowSize = 320x170"
-        print "Fullscreen = " full
-        print "OutputMethod = SDL-Software"
-        print "Renderer = software"
-        print "VSync = 0"
-    }
-    next
-}
-section == "[Graphics]" && /^(WindowSize|Fullscreen|OutputMethod|Renderer|VSync) *=/ { next }
-section == "[Rewind]" && /^Enabled *=/ { next }
-{ print }
-END { if (!seen) { print ""; rewind() } }' config.ini >config.new && mv config.new config.ini
+wide=false
+case " $* " in *" wide "*) wide=true ;; esac
+widescreen "$wide"
 
 rm -f timing.csv
 SNESRECOMP_RUN_FRAMES="$frames" SNESRECOMP_FRAME_TIMING="$PWD/timing.csv" \

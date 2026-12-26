@@ -1,5 +1,25 @@
+diff --git a/runner/src/desktop/config.c b/runner/src/desktop/config.c
+index 477aaf0..41b3478 100644
+--- a/runner/src/desktop/config.c
++++ b/runner/src/desktop/config.c
+@@ -1155,6 +1155,7 @@ void WriteConfigFile(const char *filename) {
+     { "Graphics", "Fullscreen" },
+     { "Graphics", "DisplayAspect" },
+     { "Graphics", "OutputMethod" },
++    { "Graphics", "IgnoreAspectRatio" },
+     { "Graphics", "LinearFiltering" },
+     { "Graphics", "IntegerScaling" },
+     { "Graphics", "Shader" },
+@@ -1229,6 +1230,7 @@ void WriteConfigFile(const char *filename) {
+   CfgSet(kvs, N, "Graphics", "OutputMethod", "%s",
+          g_config.output_method == kOutputMethod_OpenGL ? "OpenGL" :
+          g_config.output_method == kOutputMethod_SDLSoftware ? "SDL-Software" : "SDL");
++  CfgSet(kvs, N, "Graphics", "IgnoreAspectRatio", "%d", g_config.ignore_aspect_ratio ? 1 : 0);
+   CfgSet(kvs, N, "Graphics", "LinearFiltering", "%d", g_config.linear_filtering ? 1 : 0);
+   CfgSet(kvs, N, "Graphics", "IntegerScaling", "%d", g_config.integer_scaling ? 1 : 0);
+   CfgSet(kvs, N, "Graphics", "Shader", "%s", g_config.shader ? g_config.shader : "");
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..ae9fb70 100644
+index 1c3b3fa..4044837 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -3419,21 +3419,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
@@ -50,7 +70,7 @@ index 1c3b3fa..ae9fb70 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3687,184 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3687,315 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -63,7 +83,7 @@ index 1c3b3fa..ae9fb70 100644
 +  uint8 *pixels;
 +  size_t capacity;
 +  int width, height;
-+  SDL_Rect source, target;
++  SDL_Rect target;
 +} PresentPicture;
 +static struct {
 +  SDL_Thread *thread;
@@ -74,25 +94,106 @@ index 1c3b3fa..ae9fb70 100644
 +  bool fresh, stop, ready, failed;
 +  int output_width, output_height;
 +  unsigned submitted, shown;
++  int last_width, last_height;
 +  double busy;
 +} g_presenter;
 +
++/* Each output pixel is the average of the source pixels it covers, so small
++ * text keeps every line. Up to three source pixels per output pixel. */
++typedef struct PresentSpan { uint16 first, weight[3]; } PresentSpan;
++
++static void PresentThread_Spans(PresentSpan *spans, int source, int target) {
++  for (int i = 0; i < target; ++i) {
++    double begin = (double)i * source / target, end = (double)(i + 1) * source / target;
++    int first = (int)begin, left = 256;
++    spans[i].first = (uint16)first;
++    for (int k = 0; k < 3; ++k) {
++      double low = first + k > begin ? first + k : begin;
++      double high = first + k + 1 < end ? first + k + 1 : end;
++      int weight = high > low && first + k < source ? (int)((high - low) / (end - begin) * 256 + 0.5) : 0;
++      if (weight > left) weight = left;
++      spans[i].weight[k] = (uint16)weight;
++      left -= weight;
++    }
++    spans[i].weight[0] += (uint16)left;
++  }
++}
++
++static inline uint32 PresentThread_Mix(const uint32 *a, int step, const PresentSpan *span) {
++  uint32 rb = 0x800080, g = 0x8000;
++  for (int k = 0; k < 3; ++k) {
++    uint32 weight = span->weight[k];
++    if (!weight) continue;
++    uint32 pixel = a[k * step];
++    rb += (pixel & 0xff00ff) * weight;
++    g += (pixel & 0x00ff00) * weight;
++  }
++  return 0xff000000 | (rb >> 8 & 0xff00ff) | (g >> 8 & 0x00ff00);
++}
++
++typedef struct PresentScaler {
++  int width, height;          /* of the output */
++  int source_width, source_height;
++  SDL_Rect target;
++  PresentSpan *columns, *rows;
++  uint32 *narrowed, *output;  /* source rows at output width; finished picture */
++} PresentScaler;
++
++static void PresentThread_Scale(PresentScaler *s, const PresentPicture *picture, int width, int height) {
++  SDL_Rect target = picture->target;
++  /* Never write outside the output, whatever the viewport says. */
++  if (target.x < 0 || target.y < 0 || target.w <= 0 || target.h <= 0 ||
++      target.x + target.w > width || target.y + target.h > height) {
++    target.x = target.y = 0;
++    target.w = width;
++    target.h = height;
++  }
++  if (s->width != width || s->height != height || s->source_width != picture->width ||
++      s->source_height != picture->height || memcmp(&s->target, &target, sizeof(target))) {
++    free(s->columns); free(s->rows); free(s->narrowed); free(s->output);
++    s->width = width;
++    s->height = height;
++    s->source_width = picture->width;
++    s->source_height = picture->height;
++    s->target = target;
++    s->columns = calloc(target.w, sizeof(*s->columns));
++    s->rows = calloc(target.h, sizeof(*s->rows));
++    s->narrowed = calloc((size_t)target.w * picture->height, 4);
++    s->output = calloc((size_t)width * height, 4);
++    if (!s->columns || !s->rows || !s->narrowed || !s->output) Die("Picture allocation failed");
++    PresentThread_Spans(s->columns, picture->width, target.w);
++    PresentThread_Spans(s->rows, picture->height, target.h);
++  }
++  for (int y = 0; y < picture->height; ++y) {
++    const uint32 *source = (const uint32 *)picture->pixels + (size_t)y * picture->width;
++    uint32 *out = s->narrowed + (size_t)y * target.w;
++    for (int x = 0; x < target.w; ++x)
++      out[x] = PresentThread_Mix(source + s->columns[x].first, 1, &s->columns[x]);
++  }
++  for (int y = 0; y < target.h; ++y) {
++    const uint32 *source = s->narrowed + (size_t)s->rows[y].first * target.w;
++    uint32 *out = s->output + (size_t)(target.y + y) * width + target.x;
++    for (int x = 0; x < target.w; ++x)
++      out[x] = PresentThread_Mix(source + x, target.w, &s->rows[y]);
++  }
++}
++
 +static bool PresentThread_Show(SDL_Renderer *renderer, SDL_Texture **texture,
-+                               int *texture_width, int *texture_height,
-+                               const PresentPicture *picture) {
-+  if (!*texture || *texture_width != picture->width || *texture_height != picture->height) {
++                               PresentScaler *scaler, const PresentPicture *picture,
++                               int width, int height) {
++  if (width <= 0 || height <= 0) return false;
++  bool resized = scaler->width != width || scaler->height != height;
++  PresentThread_Scale(scaler, picture, width, height);
++  if (!*texture || resized) {
 +    if (*texture) SDL_DestroyTexture(*texture);
-+    snesrecomp_sdl_set_texture_linear(NULL, g_config.linear_filtering);
 +    *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-+                                 SDL_TEXTUREACCESS_STREAMING, picture->width, picture->height);
++                                 SDL_TEXTUREACCESS_STREAMING, width, height);
 +    if (!*texture) return false;
 +    snesrecomp_sdl_set_texture_opaque(*texture);
-+    *texture_width = picture->width;
-+    *texture_height = picture->height;
 +  }
-+  SDL_UpdateTexture(*texture, NULL, picture->pixels, picture->width * 4);
++  SDL_UpdateTexture(*texture, NULL, scaler->output, width * 4);
 +  SDL_RenderClear(renderer);
-+  snesrecomp_sdl_render_texture(renderer, *texture, &picture->source, &picture->target);
++  SDL_RenderCopy(renderer, *texture, NULL, NULL);
 +  SDL_RenderPresent(renderer);
 +  return true;
 +}
@@ -100,7 +201,8 @@ index 1c3b3fa..ae9fb70 100644
 +static int PresentThread_Main(void *data) {
 +  SDL_Window *window = data;
 +  SDL_Texture *texture = NULL;
-+  int texture_width = 0, texture_height = 0, width = 0, height = 0;
++  PresentScaler scaler = {0};
++  int width = 0, height = 0;
 +  SDL_Renderer *renderer = snesrecomp_sdl_create_renderer(
 +      window, g_config.output_method == kOutputMethod_SDLSoftware, VSyncInterval());
 +  if (!renderer || !snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
@@ -124,8 +226,8 @@ index 1c3b3fa..ae9fb70 100644
 +    g_presenter.fresh = false;
 +    SDL_UnlockMutex(g_presenter.mutex);
 +    double start = MonotonicSeconds();
-+    bool shown = PresentThread_Show(renderer, &texture, &texture_width, &texture_height,
-+                                    &g_presenter.pictures[picture]);
++    bool shown = PresentThread_Show(renderer, &texture, &scaler,
++                                    &g_presenter.pictures[picture], width, height);
 +    double elapsed = MonotonicSeconds() - start;
 +    if (!snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
 +      width = height = 0;
@@ -138,6 +240,7 @@ index 1c3b3fa..ae9fb70 100644
 +    g_presenter.busy += elapsed;
 +  }
 +  SDL_UnlockMutex(g_presenter.mutex);
++  free(scaler.columns); free(scaler.rows); free(scaler.narrowed); free(scaler.output);
 +  if (texture) SDL_DestroyTexture(texture);
 +  if (renderer) SDL_DestroyRenderer(renderer);
 +  /* The window may keep a GL context of its own; the game thread frees it. */
@@ -153,8 +256,9 @@ index 1c3b3fa..ae9fb70 100644
 +    SDL_UnlockMutex(g_presenter.mutex);
 +    SDL_WaitThread(g_presenter.thread, NULL);
 +    if (g_presenter.shown)
-+      printf("Display: showed %u of %u pictures, %.3f ms each\n", g_presenter.shown,
-+             g_presenter.submitted, g_presenter.busy * 1000 / g_presenter.shown);
++      printf("Display: showed %u of %u pictures (%dx%d), %.3f ms each\n", g_presenter.shown,
++             g_presenter.submitted, g_presenter.last_width, g_presenter.last_height,
++             g_presenter.busy * 1000 / g_presenter.shown);
 +  }
 +  if (g_presenter.wake) SDL_DestroyCond(g_presenter.wake);
 +  if (g_presenter.started) SDL_DestroyCond(g_presenter.started);
@@ -205,10 +309,14 @@ index 1c3b3fa..ae9fb70 100644
 +  int output_width, output_height;
 +  PresentThread_GetOutputSize(&output_width, &output_height);
 +  SdlRenderer_SetRects(width, height, output_width, output_height);
-+  picture->width = width;
-+  picture->height = height;
-+  picture->source = g_sdl_renderer_rect;
++  picture->width = g_presenter.last_width = width;
++  picture->height = g_presenter.last_height = height;
 +  picture->target = g_sdl_present_rect;
++  if (g_config.ignore_aspect_ratio) {
++    picture->target.x = picture->target.y = 0;
++    picture->target.w = output_width;
++    picture->target.h = output_height;
++  }
 +  *pixels = picture->pixels;
 +  *pitch = width * 4;
 +}
@@ -231,11 +339,54 @@ index 1c3b3fa..ae9fb70 100644
 +  &PresentThread_BeginDraw,
 +  &PresentThread_EndDraw,
 +};
++
++/* There is no window to close: hold Escape for a second to quit. V switches
++ * between the original shape and filling the screen. */
++static Uint32 g_escape_since;
++static bool g_escape_down;
++static void HandheldEvent(const SDL_Event *event) {
++  if (event->type != SDL_KEYDOWN && event->type != SDL_KEYUP) return;
++  bool down = event->type == SDL_KEYDOWN;
++  if (event->key.keysym.sym == SDLK_ESCAPE) {
++    if (down && !g_escape_down) g_escape_since = SDL_GetTicks();
++    g_escape_down = down;
++  } else if (event->key.keysym.sym == SDLK_v && down && !event->key.repeat) {
++    g_config.ignore_aspect_ratio = !g_config.ignore_aspect_ratio;
++    g_config_dirty = true;
++  }
++}
++static bool HandheldQuitHeld(void) {
++  return g_escape_down && SDL_GetTicks() - g_escape_since >= 1000;
++}
++/* The battery can run out at any time, so write the save when the game does
++ * instead of only on exit. Waits until the save has stopped changing. */
++static void HandheldSaveWhenChanged(const SnesDesktopHostGame *game) {
++  static uint8 *seen;
++  static int size, countdown = 60;
++  static bool pending;
++  if (--countdown > 0) return;
++  countdown = 60;
++  if (!g_sram || g_sram_size <= 0) return;
++  if (size != g_sram_size) {
++    free(seen);
++    seen = malloc(g_sram_size);
++    size = seen ? g_sram_size : 0;
++    if (seen) memcpy(seen, g_sram, size);
++    return;
++  }
++  if (memcmp(seen, g_sram, size)) {
++    memcpy(seen, g_sram, size);
++    pending = true;
++  } else if (pending) {
++    pending = false;
++    if (!game->sram_write_allowed || game->sram_write_allowed()) RtlWriteSram();
++  }
++}
 +#else
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +3873,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4004,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -243,3 +394,27 @@ index 1c3b3fa..ae9fb70 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
+@@ -5881,6 +6195,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+       if (HandleDeviceEvent(&event))
+         continue;
+       if (game->handle_event && game->handle_event(&event)) continue;
++#if SNESRECOMP_PRESENT_THREAD
++      HandheldEvent(&event);
++#endif
+       switch (event.type) {
+       case SDL_MOUSEWHEEL:
+         if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
+@@ -5928,6 +6245,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+         break;
+       }
+     }
++#if SNESRECOMP_PRESENT_THREAD
++    if (HandheldQuitHeld()) {
++      running = false;
++      exit_reason = "Escape held";
++    }
++    HandheldSaveWhenChanged(game);
++#endif
+     if (!running)
+       break;
+ #if SNESRECOMP_TRACE

@@ -1,0 +1,53 @@
+# Shared by play.sh and run-test.sh, which run it in the game's folder.
+
+# First run: the CardputerZero key layout. The arrow keys need Fn there.
+# The game writes its own keybinds.ini when there is none, so look for a mark.
+if [ ! -f .keys-installed ]; then
+    [ ! -f keybinds.ini ] || cp keybinds.ini keybinds.ini.old
+    cp keybinds.default.ini keybinds.ini && : >.keys-installed
+fi
+[ -f config.ini ] || cp config.default.ini config.ini
+
+# configure FULLSCREEN [VIEW]: VIEW 0 keeps the shape, 1 fills the screen,
+# and none leaves it as the player last had it. The game rewrites config.ini,
+# so this runs every time. Rewind is off because it saves a snapshot every few
+# frames.
+configure() {
+    awk -v full="$1" -v view="${2:-}" '
+function rewind() { print "[Rewind]"; print "Enabled = 0" }
+/^\[/ {
+    section = $0
+    if (section == "[Rewind]") { rewind(); seen = 1; next }
+    print
+    if (section == "[Graphics]") {
+        print "WindowSize = 320x170"
+        print "Fullscreen = " full
+        print "OutputMethod = SDL-Software"
+        print "Renderer = software"
+        print "VSync = 0"
+        if (view != "") print "IgnoreAspectRatio = " view
+    }
+    next
+}
+section == "[Graphics]" && /^(WindowSize|Fullscreen|OutputMethod|Renderer|VSync) *=/ { next }
+section == "[Graphics]" && view != "" && /^IgnoreAspectRatio *=/ { next }
+section == "[Rewind]" && /^Enabled *=/ { next }
+{ print }
+END { if (!seen) { print ""; rewind() } }' config.ini >config.new && mv config.new config.ini
+}
+
+# widescreen true|false
+widescreen() {
+    cat >mods/preloaded/state.toml <<EOF
+format_version = 1
+
+[[package]]
+id = "super-mario-world.enhancement.widescreen"
+version = "1.0.0"
+
+[[feature]]
+package_id = "super-mario-world.enhancement.widescreen"
+id = "widescreen"
+enabled = $1
+EOF
+}

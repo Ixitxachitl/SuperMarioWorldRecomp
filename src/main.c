@@ -185,7 +185,10 @@ int main(int argc,char **argv) {
 #endif
     .display_aspect_supported=1,.shader_supported=1,
     .editable_state_menu_controller=1,
-    .rewind_settings=1,.in_game_launcher=1,
+    .rewind_settings=1,
+#if !SNESRECOMP_PRESENT_THREAD /* the launcher needs the renderer, which that thread owns */
+    .in_game_launcher=1,
+#endif
     .create_spc_player=create_spc,.replay_session=&kSmwReplaySession,
     .on_rom_loaded=rom_loaded,.on_machine_ready=ready,.on_reset=reset,.on_shutdown=stop,
     .prepare_frame=prepare,.begin_sim_frame=begin_raster,.end_sim_frame=end_raster,

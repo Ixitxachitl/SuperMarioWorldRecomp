@@ -37,17 +37,14 @@ pack_game() {
     local pack="$out/smw-cardputer"
     rm -rf "$pack"
     mkdir -p "$pack"
-    cp "$out/game/SuperMarioWorldCardputerZero" "$here/run-test.sh" "$pack/"
+    cp "$out/game/SuperMarioWorldCardputerZero" "$here/run-test.sh" "$here/play.sh" \
+        "$here/settings.sh" "$here/keybinds.default.ini" \
+        "$here/install-launcher.sh" "$here/icon.png" "$pack/"
     cp -r "$out/game/assets" "$out/game/mods" "$pack/"
     cp "$1" "$pack/smw.sfc"
     aarch64-linux-gnu-strip "$pack/SuperMarioWorldCardputerZero"
-    # Up to [Sound] only: [KeyMap] has a Fullscreen hotkey of its own.
-    sed -e '1,/^\[Sound\]/{' \
-        -e 's/^WindowSize = .*/WindowSize = 320x170/' \
-        -e 's/^Fullscreen = .*/Fullscreen = 1/' \
-        -e 's/^SkipLauncher = .*/SkipLauncher = 1/' \
-        -e 's/^OutputMethod = .*/OutputMethod = SDL-Software/' \
-        -e '}' "$root/config.ini" >"$pack/config.ini"
+    # settings.sh adjusts it. A new name, so an update keeps changed settings.
+    sed 's/^IgnoreAspectRatio = .*/IgnoreAspectRatio = 1/' "$root/config.ini" >"$pack/config.default.ini"
     tar -C "$out" -czf "$out/smw-cardputer.tar.gz" smw-cardputer
     echo "Built $out/smw-cardputer.tar.gz"
 }

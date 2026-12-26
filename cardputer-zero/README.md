@@ -11,15 +11,14 @@ list in `mods/`: widescreen and co-op, both off.
 
 - All ROM-independent code compiles for ARM64. The only symbols missing at link
   time are the ones generated from the ROM.
-- The game builds from a real ROM and runs on a real device. Without a display
-  half the frames take under 14.8 ms, inside the 16.6 ms that 60 fps allows.
-- On the panel it reached 45.5 fps, because the game waited for each picture to
-  be sent. `patches/present-thread.patch` moves that to a second thread, so the
-  panel skips pictures instead. This has only run under QEMU so far.
-- Loading pauses of 0.5 to 1.5 seconds happen on a few frames. Not yet explained.
-- The engine speed test has run on a real device: per frame, on one core, 6.3 ms
-  for a 4:3 picture, 9.0 ms for widescreen and 3.9 ms for sound.
-- **Not done:** a full-screen 320x170 view, the key layout, and `.deb` packaging.
+- The game runs on a real device's panel at about 59 fps outside loading, with
+  half the frames under 13.3 ms. The panel takes about 21 ms for a picture, so
+  it shows roughly 47 of them a second; the game does not wait for it.
+- The longest pauses are loading. A real SNES stops for 0.8 to 1 second there;
+  this takes 0.5 to 1.6 seconds.
+- Only tried under QEMU so far: the filled view, the key layout, saving during
+  play and the launcher entry.
+- **Not done:** `.deb` packaging, and real widescreen at full speed.
 
 ## Setup
 
@@ -45,9 +44,26 @@ Needs your own US ROM.
     cardputer-zero/build.sh game /path/to/smw.sfc
 
 This first applies `patches/` to the engine in `snesrecomp/`, then writes
-`build/smw-cardputer.tar.gz`. On the device, unpack it and run
-`./run-test.sh` for the game's cost without a display, or `./run-test.sh screen`
-to show it on the panel.
+`build/smw-cardputer.tar.gz`. Unpack it in the home folder on the device.
+Unpacking a newer one over it keeps saves, settings and keys.
+
+- `./play.sh` starts the game.
+- `./install-launcher.sh` adds it to the stock launcher; `remove` undoes that.
+- `./run-test.sh screen` times 3000 frames; add `wide` for real widescreen.
+
+| Key | Action |
+| --- | --- |
+| `W` `A` `S` `D` | Move |
+| `K` | Jump (B) |
+| `J` | Run, grab (Y) |
+| `L` | Spin jump (A) |
+| `I` | X |
+| `Q` / `E` | L / R |
+| `Enter` / `Space` | Start / Select |
+| `V` | Fill the screen, or keep the original shape |
+| `Esc` held for 1 second | Quit |
+
+The keys, apart from `V` and `Esc`, are in `keybinds.ini`.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.
