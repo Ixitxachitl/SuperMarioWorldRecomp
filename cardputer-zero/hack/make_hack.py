@@ -68,7 +68,7 @@ def entries(rom, image, work):
 def scaffold(project, image, name):
     for folder in ('recomp', 'src'):
         (project / folder).mkdir(parents=True, exist_ok=True)
-    for file in ('CMakeLists.txt', 'src/main.c', 'recomp/generate.toml'):
+    for file in ('CMakeLists.txt', 'src/main.c', 'src/profile.c', 'src/profile.h', 'recomp/generate.toml'):
         shutil.copyfile(HERE / file, project / file)
     for file in ('src/second_screen.c', 'src/second_screen.h'):
         shutil.copyfile(ROOT / file, project / file)

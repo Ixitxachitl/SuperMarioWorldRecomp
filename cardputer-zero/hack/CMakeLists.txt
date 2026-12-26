@@ -12,4 +12,4 @@ add_compile_options(-flto=${_processors})
 add_link_options(-flto=${_processors} -O3)
 # The name the scripts on the device start.
 snesrecomp_add_game(SuperMarioWorldCardputerZero TIER2 METADATA "${CMAKE_CURRENT_SOURCE_DIR}/title.json"
-    SOURCES src/main.c src/second_screen.c)
+    SOURCES src/main.c src/second_screen.c src/profile.c)

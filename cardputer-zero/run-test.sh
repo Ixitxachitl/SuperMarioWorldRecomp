@@ -7,9 +7,12 @@
 #   ./run-test.sh play          play it yourself; hold Esc to end and see the times
 #   ./run-test.sh record        the same, and list the code that was not converted,
 #                               to build a hack again with it
+#   ./run-test.sh profile       like the first, and list what a hack's time goes to
 cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
+rm -f profile.txt
+[ "${1:-}" != profile ] || export SMW_PROFILE="$PWD/profile.txt"
 cp config.ini config.kept
 view=filled
 case " $* " in *" wide "*) view=wide ;; esac
@@ -101,3 +104,15 @@ END {
         printf "  frame %-5d %7.1f ms, game code %7.1f ms, %.1f console frames\n", f[i], t[i], g[i], c[i]
 }'
 rm -f work.txt
+if [ -s profile.txt ]; then
+    echo "Where the game thread's time went:"
+    { gzip -dc functions.gz; awk '{ s = $1; while (length(s) < 16) s = "0" s; print s, "?" }' profile.txt; } |
+        LC_ALL=C sort -s -k1,1 | awk '
+$2 != "?" { name = $2; next }
+length($1) == 16 && $1 >= "0000000010000000" { name = "(outside the game: system libraries)" }
+{ n++; hits[name]++; if (name ~ /_[0-9A-F]{6}_M[01]X[01]/) converted++ }
+END {
+    printf "  %5.1f%% converted code itself\n", 100 * converted / n
+    for (name in hits) printf "  %5.1f%% %s\n", 100 * hits[name] / n, name
+}' | sort -rn | head -n "${LINES_SHOWN:-45}"
+fi

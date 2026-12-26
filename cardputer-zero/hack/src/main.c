@@ -4,7 +4,9 @@
 #include "snesrecomp_rom_identity.h"
 #include "beam_frame_driver.h"
 #include "common_cpu_infra.h"
+#include "common_rtl.h"
 #include "second_screen.h"
+#include "profile.h"
 #include "snes/interp_bridge.h"
 #include "snes/ppu.h"
 #include <stdlib.h>
@@ -26,14 +28,32 @@ static void after(const SnesDesktopHostFrameStats *stats) {
   (void)stats;
   SecondScreenPoll();
 }
+/* The game thread only hands over what happened to the picture during a frame.
+ * The display thread draws it: slots 0 to 4 are its pictures, 5 is for menus. */
+static PpuDetachedField *fields[6];
+static bool detach(unsigned slot, const uint8_t *native) {
+  (void)native;
+  return slot < 5 && ppu_rasterDetach(&fields[slot]);
+}
+static void draw_detached(unsigned slot, uint8_t *pixels, size_t pitch) {
+  ppu_rasterDrawDetached(fields[slot], pixels, pitch);
+}
+static int draw(uint8_t *pixels, size_t pitch, const uint8_t *native, int width, int height, double alpha) {
+  (void)native, (void)alpha;
+  if (width != 256 || height != 224 || !ppu_rasterDetach(&fields[5])) return 0;
+  ppu_rasterDrawDetached(fields[5], pixels, pitch);
+  return 1;
+}
 int main(int argc, char **argv) {
+  profile_start();
   /* Skip through the game's wait for the next frame instead of spinning. */
   if (!getenv("SMW_HACK_SPIN")) interp_bridge_set_idle_poll_any();
   /* The device has no time to spare. Interrupts are taken a few instructions
-   * less exactly, and the sound processor catches up less often between the
-   * game's accesses to it, which still see it exactly up to date. */
+   * less exactly. The sound processor follows on another core in larger steps;
+   * the game's accesses to it still see it exactly up to date. */
+  RtlLetApuRunElsewhere();
   setenv("SNESRECOMP_BEAM_EXACT", "0", 0);
-  setenv("SNESRECOMP_LLE_APU_FLUSH_THRESH", "4096", 0);
+  setenv("SNESRECOMP_LLE_APU_FLUSH_THRESH", "16384", 0);
   if (!getenv("SMW_HACK_SPRITE_STATUS")) PpuSkipSpriteStatus();
   static const SnesDesktopHostGame game = {
     .display_name = SNESRECOMP_GAME_NAME, .window_title = SNESRECOMP_GAME_NAME,
@@ -47,6 +67,7 @@ int main(int argc, char **argv) {
     .rewind_settings = 1,
     .picture_finished = SecondScreenPicture, .key_pressed = SecondScreenKey,
     .after_run_frame = after,
+    .raster_deferred = 1, .detach_frame = detach, .draw_detached = draw_detached, .draw_frame = draw,
   };
   return snesrecomp_desktop_main(&game, argc, argv);
 }

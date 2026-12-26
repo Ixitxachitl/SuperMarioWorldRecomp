@@ -59,6 +59,9 @@ pack_game() {
     cp -r "$built/assets" "$pack/"
     [ ! -d "$built/mods" ] || cp -r "$built/mods" "$pack/"
     cp "$1" "$pack/smw.sfc"
+    # The names of its functions, for run-test.sh profile.
+    aarch64-linux-gnu-nm -n --defined-only "$pack/SuperMarioWorldCardputerZero" |
+        awk '$2 ~ /^[tTwW]$/ && $3 !~ /^\$/ { print $1, $3 }' | gzip -9 >"$pack/functions.gz"
     aarch64-linux-gnu-strip "$pack/SuperMarioWorldCardputerZero"
     # settings.sh adjusts it. A new name, so an update keeps changed settings.
     sed 's/^IgnoreAspectRatio = .*/IgnoreAspectRatio = 1/' "$root/config.ini" >"$pack/config.default.ini"
