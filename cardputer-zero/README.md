@@ -11,12 +11,11 @@ list in `mods/`: widescreen and co-op, both off.
 
 - All ROM-independent code compiles for ARM64. The only symbols missing at link
   time are the ones generated from the ROM.
-- With stand-ins for those symbols, the packed program runs under QEMU and
-  `run-test.sh` reports its timings.
+- The game builds from a real ROM and runs 3000 frames on a real device without a
+  display: 8.2 ms a frame for game code and sound, 5.8 ms for the picture.
 - The engine speed test has run on a real device: per frame, on one core, 6.3 ms
   for a 4:3 picture, 9.0 ms for widescreen and 3.9 ms for sound.
-- **Not done:** a build with real game code, showing it on the panel, the 320x170
-  view, the key layout, and `.deb` packaging.
+- **Not done:** showing it on the panel, a full-screen 320x170 view, the key layout, and `.deb` packaging.
 
 ## Setup
 
@@ -37,7 +36,7 @@ data. It does not time game code, the title's own renderer, SDL or the panel.
 
 ## Game build
 
-Needs your own US ROM. Not yet tried with a real one.
+Needs your own US ROM.
 
     cardputer-zero/build.sh game /path/to/smw.sfc
 
