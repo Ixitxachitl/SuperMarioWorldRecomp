@@ -50,6 +50,12 @@ if(SNESRECOMP_SELECTED_EXECUTABLE STREQUAL "SuperMarioWorldCoopSNESRecomp")
     list(APPEND SMW_TITLE_SOURCES src/coop_patch.c)
     list(APPEND SMW_DEFINITIONS SMW_COOP_BUILD=1)
 endif()
+# CardputerZero (ARM64 Linux handheld): no netplay and no Captain Falcon asset
+# extractor, whose PyInstaller helper cannot be cross-compiled.
+if(SNESRECOMP_SELECTED_EXECUTABLE STREQUAL "SuperMarioWorldCardputerZero")
+    set(SMW_TARGET SuperMarioWorldCardputerZero)
+    set(SMW_METADATA "${CMAKE_CURRENT_SOURCE_DIR}/title-cardputer-zero.json")
+endif()
 snesrecomp_add_game(${SMW_TARGET} TIER2 METADATA "${SMW_METADATA}"
     SOURCES ${SMW_TITLE_SOURCES} ${SMW_OVERRIDE_SOURCES}
     DEFINITIONS ${SMW_DEFINITIONS}

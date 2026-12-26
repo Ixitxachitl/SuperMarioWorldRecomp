@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "executable": "SuperMarioWorldCardputerZero",
+  "name": "Super Mario World",
+  "players": 2,
+  "identity": "rom_identity.txt",
+  "mods": "mods/preloaded",
+  "widescreen": true,
+  "netplay": false,
+  "foreign_controllers": true,
+  "cover": "recomp/launcher/boxart.tga"
+}
