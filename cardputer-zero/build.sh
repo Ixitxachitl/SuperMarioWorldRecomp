@@ -10,7 +10,21 @@ root="$(dirname "$here")"
 out="$here/build"
 jobs="${JOBS:-$(nproc)}"
 
+# The engine is a submodule of another project, so changes to it live here.
+patch_engine() {
+    local patch
+    for patch in "$here"/patches/*.patch; do
+        if git -C "$root/snesrecomp" apply --check "$patch" 2>/dev/null; then
+            git -C "$root/snesrecomp" apply "$patch"
+        elif ! git -C "$root/snesrecomp" apply --check --reverse "$patch"; then
+            echo "$(basename "$patch") does not fit the engine in snesrecomp/." >&2
+            exit 1
+        fi
+    done
+}
+
 build_game() {
+    patch_engine
     python3 "$root/snesrecomp/tools/build_game.py" --title "$root" --rom "$1" \
         --metadata title-cardputer-zero.json --profile release --jobs "$jobs" \
         --build-dir "$out/game" --cache "$out/cache" \

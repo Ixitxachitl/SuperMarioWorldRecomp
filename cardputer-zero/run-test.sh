@@ -44,14 +44,14 @@ if [ ! -s timing.csv ]; then
     grep -v '^{"snesrecomp' run.log | tail -n 25
     exit 1
 fi
-grep -E '^Renderer:|SDL init ok' run.log
+grep -E '^Renderer:|^Display:|SDL init ok' run.log
 awk -F, '
 NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
 {
     n++; t = 0
     parts = split("guest raster acquire compose present", s, " ")
     for (k = 1; k <= parts; k++) { v = $col[s[k] "_ms"]; sum[s[k]] += v; t += v }
-    printf "%.3f %d\n", t, $1 >"work.txt"
+    printf "%.3f %d %.1f %.1f\n", t, $1, $col["guest_ms"], $col["guest_periods"] >"work.txt"
     work += t; if (t > 16.64) late++
     wait += $col["wait_ms"]; span = $col["field_seconds"]
 }
@@ -63,12 +63,12 @@ END {
     printf "over the 60 fps limit: %d of %d (%.1f%%)\n", late, n, 100 * late / n
 }' timing.csv
 sort -n work.txt | awk '
-{ t[NR] = $1; f[NR] = $2 }
+{ t[NR] = $1; f[NR] = $2; g[NR] = $3; c[NR] = $4 }
 function at(p,  i) { i = int(NR * p); return t[i < 1 ? 1 : i] }
 END {
     printf "half under %.3f ms, 95%% under %.3f ms, 99%% under %.3f ms\n", at(.5), at(.95), at(.99)
-    printf "slowest:"
-    for (i = NR; i > NR - 5 && i > 0; i--) printf " %.1f ms (frame %d)", t[i], f[i]
-    print ""
+    print "slowest frames (console frames = time the same work takes on a real SNES):"
+    for (i = NR; i > NR - 5 && i > 0; i--)
+        printf "  frame %-5d %7.1f ms, game code %7.1f ms, %.1f console frames\n", f[i], t[i], g[i], c[i]
 }'
 rm -f work.txt

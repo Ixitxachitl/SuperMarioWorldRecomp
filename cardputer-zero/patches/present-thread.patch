@@ -1,0 +1,245 @@
+diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
+index 1c3b3fa..ae9fb70 100644
+--- a/runner/src/desktop/host_main.c
++++ b/runner/src/desktop/host_main.c
+@@ -3419,21 +3419,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
+   }
+ }
+ 
+-static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
+-  /* SDL_QueryTexture is gone in SDL3; the shim reads w/h either way. */
+-  int texture_width = 0, texture_height = 0;
+-  snesrecomp_sdl_get_texture_size(g_texture, &texture_width, &texture_height);
+-  if (texture_width != width || texture_height != height) {
+-    SDL_DestroyTexture(g_texture);
+-    g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
+-                                  SDL_TEXTUREACCESS_STREAMING, width, height);
+-    if (!g_texture)
+-      Die("SDL texture allocation failed");
+-    snesrecomp_sdl_set_texture_linear(g_texture, g_config.linear_filtering);
+-  }
+-  snesrecomp_sdl_set_texture_opaque(g_texture);
+-  int output_width = 0, output_height = 0;
+-  SdlRenderer_GetOutputSize(&output_width, &output_height);
++static void SdlRenderer_SetRects(int width, int height, int output_width, int output_height) {
+   SnesDisplayViewport viewport;
+   SnesDisplayAspect_ComputeViewport(width / g_present_horizontal_scale, height, output_width, output_height,
+                                     SnesDisplayAspect_Clamp(g_config.display_aspect),
+@@ -3450,6 +3436,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
+   g_sdl_present_rect.h = viewport.height;
+   g_sdl_renderer_rect.w = width;
+   g_sdl_renderer_rect.h = height;
++}
++
++static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
++  /* SDL_QueryTexture is gone in SDL3; the shim reads w/h either way. */
++  int texture_width = 0, texture_height = 0;
++  snesrecomp_sdl_get_texture_size(g_texture, &texture_width, &texture_height);
++  if (texture_width != width || texture_height != height) {
++    SDL_DestroyTexture(g_texture);
++    g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
++                                  SDL_TEXTUREACCESS_STREAMING, width, height);
++    if (!g_texture)
++      Die("SDL texture allocation failed");
++    snesrecomp_sdl_set_texture_linear(g_texture, g_config.linear_filtering);
++  }
++  snesrecomp_sdl_set_texture_opaque(g_texture);
++  int output_width = 0, output_height = 0;
++  SdlRenderer_GetOutputSize(&output_width, &output_height);
++  SdlRenderer_SetRects(width, height, output_width, output_height);
+   HostProfileToken lock_start=ProfileStart();
+   if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
+                                    (void **)pixels, pitch)) {
+@@ -3683,6 +3687,184 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+   g_game->host_observation(&o);
+ }
+ 
++#if SNESRECOMP_PRESENT_THREAD
++/* For a display that takes longer than a game frame to accept a picture. One
++ * thread owns the renderer and always shows the newest finished picture; the
++ * game never waits for it. g_renderer and g_texture stay NULL, so no other
++ * code can touch the renderer from the game thread. */
++typedef struct PresentPicture {
++  uint8 *pixels;
++  size_t capacity;
++  int width, height;
++  SDL_Rect source, target;
++} PresentPicture;
++static struct {
++  SDL_Thread *thread;
++  SDL_mutex *mutex;
++  SDL_cond *wake, *started;
++  PresentPicture pictures[3];
++  int drawing, waiting, showing;  /* indexes into pictures */
++  bool fresh, stop, ready, failed;
++  int output_width, output_height;
++  unsigned submitted, shown;
++  double busy;
++} g_presenter;
++
++static bool PresentThread_Show(SDL_Renderer *renderer, SDL_Texture **texture,
++                               int *texture_width, int *texture_height,
++                               const PresentPicture *picture) {
++  if (!*texture || *texture_width != picture->width || *texture_height != picture->height) {
++    if (*texture) SDL_DestroyTexture(*texture);
++    snesrecomp_sdl_set_texture_linear(NULL, g_config.linear_filtering);
++    *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                                 SDL_TEXTUREACCESS_STREAMING, picture->width, picture->height);
++    if (!*texture) return false;
++    snesrecomp_sdl_set_texture_opaque(*texture);
++    *texture_width = picture->width;
++    *texture_height = picture->height;
++  }
++  SDL_UpdateTexture(*texture, NULL, picture->pixels, picture->width * 4);
++  SDL_RenderClear(renderer);
++  snesrecomp_sdl_render_texture(renderer, *texture, &picture->source, &picture->target);
++  SDL_RenderPresent(renderer);
++  return true;
++}
++
++static int PresentThread_Main(void *data) {
++  SDL_Window *window = data;
++  SDL_Texture *texture = NULL;
++  int texture_width = 0, texture_height = 0, width = 0, height = 0;
++  SDL_Renderer *renderer = snesrecomp_sdl_create_renderer(
++      window, g_config.output_method == kOutputMethod_SDLSoftware, VSyncInterval());
++  if (!renderer || !snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
++    printf("Failed to create renderer: %s\n", SDL_GetError());
++  else
++    printf("Renderer: %s, on its own thread, %dx%d\n",
++           snesrecomp_sdl_renderer_name(renderer), width, height);
++  SDL_LockMutex(g_presenter.mutex);
++  g_presenter.output_width = width;
++  g_presenter.output_height = height;
++  g_presenter.failed = !renderer || width <= 0 || height <= 0;
++  g_presenter.ready = true;
++  SDL_CondSignal(g_presenter.started);
++  while (!g_presenter.failed) {
++    while (!g_presenter.fresh && !g_presenter.stop)
++      SDL_CondWait(g_presenter.wake, g_presenter.mutex);
++    if (g_presenter.stop) break;
++    int picture = g_presenter.waiting;
++    g_presenter.waiting = g_presenter.showing;
++    g_presenter.showing = picture;
++    g_presenter.fresh = false;
++    SDL_UnlockMutex(g_presenter.mutex);
++    double start = MonotonicSeconds();
++    bool shown = PresentThread_Show(renderer, &texture, &texture_width, &texture_height,
++                                    &g_presenter.pictures[picture]);
++    double elapsed = MonotonicSeconds() - start;
++    if (!snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
++      width = height = 0;
++    SDL_LockMutex(g_presenter.mutex);
++    if (width > 0 && height > 0) {
++      g_presenter.output_width = width;
++      g_presenter.output_height = height;
++    }
++    g_presenter.shown += shown;
++    g_presenter.busy += elapsed;
++  }
++  SDL_UnlockMutex(g_presenter.mutex);
++  if (texture) SDL_DestroyTexture(texture);
++  if (renderer) SDL_DestroyRenderer(renderer);
++  /* The window may keep a GL context of its own; the game thread frees it. */
++  if (SDL_GL_GetCurrentContext()) SDL_GL_MakeCurrent(window, NULL);
++  return 0;
++}
++
++static void PresentThread_Destroy(void) {
++  if (g_presenter.thread) {
++    SDL_LockMutex(g_presenter.mutex);
++    g_presenter.stop = true;
++    SDL_CondSignal(g_presenter.wake);
++    SDL_UnlockMutex(g_presenter.mutex);
++    SDL_WaitThread(g_presenter.thread, NULL);
++    if (g_presenter.shown)
++      printf("Display: showed %u of %u pictures, %.3f ms each\n", g_presenter.shown,
++             g_presenter.submitted, g_presenter.busy * 1000 / g_presenter.shown);
++  }
++  if (g_presenter.wake) SDL_DestroyCond(g_presenter.wake);
++  if (g_presenter.started) SDL_DestroyCond(g_presenter.started);
++  if (g_presenter.mutex) SDL_DestroyMutex(g_presenter.mutex);
++  for (int i = 0; i < 3; ++i) free(g_presenter.pictures[i].pixels);
++  memset(&g_presenter, 0, sizeof(g_presenter));
++}
++
++static bool PresentThread_Init(SDL_Window *window) {
++  g_presenter.waiting = 1;
++  g_presenter.showing = 2;
++  g_presenter.mutex = SDL_CreateMutex();
++  g_presenter.wake = SDL_CreateCond();
++  g_presenter.started = SDL_CreateCond();
++  if (g_presenter.mutex && g_presenter.wake && g_presenter.started)
++    g_presenter.thread = SDL_CreateThread(PresentThread_Main, "present", window);
++  if (!g_presenter.thread) {
++    printf("Failed to start the display thread: %s\n", SDL_GetError());
++    PresentThread_Destroy();
++    return false;
++  }
++  SDL_LockMutex(g_presenter.mutex);
++  while (!g_presenter.ready) SDL_CondWait(g_presenter.started, g_presenter.mutex);
++  bool failed = g_presenter.failed;
++  SDL_UnlockMutex(g_presenter.mutex);
++  if (failed) PresentThread_Destroy();
++  return !failed;
++}
++
++static void PresentThread_GetOutputSize(int *width, int *height) {
++  *width = *height = 0;
++  if (!g_presenter.thread) return;
++  SDL_LockMutex(g_presenter.mutex);
++  *width = g_presenter.output_width;
++  *height = g_presenter.output_height;
++  SDL_UnlockMutex(g_presenter.mutex);
++}
++
++static void PresentThread_BeginDraw(int width, int height, uint8 **pixels, int *pitch) {
++  PresentPicture *picture = &g_presenter.pictures[g_presenter.drawing];
++  size_t size = (size_t)width * height * 4;
++  if (picture->capacity < size) {
++    free(picture->pixels);
++    picture->pixels = malloc(size);
++    if (!picture->pixels) Die("Picture allocation failed");
++    picture->capacity = size;
++  }
++  int output_width, output_height;
++  PresentThread_GetOutputSize(&output_width, &output_height);
++  SdlRenderer_SetRects(width, height, output_width, output_height);
++  picture->width = width;
++  picture->height = height;
++  picture->source = g_sdl_renderer_rect;
++  picture->target = g_sdl_present_rect;
++  *pixels = picture->pixels;
++  *pitch = width * 4;
++}
++
++static void PresentThread_EndDraw(void) {
++  SDL_LockMutex(g_presenter.mutex);
++  int free_picture = g_presenter.waiting;
++  g_presenter.waiting = g_presenter.drawing;
++  g_presenter.drawing = free_picture;
++  g_presenter.fresh = true;
++  ++g_presenter.submitted;
++  SDL_CondSignal(g_presenter.wake);
++  SDL_UnlockMutex(g_presenter.mutex);
++}
++
++static const struct RendererFuncs kSdlRendererFuncs = {
++  &PresentThread_Init,
++  &PresentThread_Destroy,
++  &PresentThread_GetOutputSize,
++  &PresentThread_BeginDraw,
++  &PresentThread_EndDraw,
++};
++#else
+ static const struct RendererFuncs kSdlRendererFuncs = {
+   &SdlRenderer_Init,
+   &SdlRenderer_Destroy,
+@@ -3691,6 +3873,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+   &SdlRenderer_EndDraw,
+   &SdlRenderer_Reconfigure,
+ };
++#endif
+ 
+ void MkDir(const char *s) {
+ #if defined(_WIN32)

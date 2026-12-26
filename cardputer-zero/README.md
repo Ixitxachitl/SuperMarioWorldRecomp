@@ -11,11 +11,15 @@ list in `mods/`: widescreen and co-op, both off.
 
 - All ROM-independent code compiles for ARM64. The only symbols missing at link
   time are the ones generated from the ROM.
-- The game builds from a real ROM and runs 3000 frames on a real device without a
-  display: 8.2 ms a frame for game code and sound, 5.8 ms for the picture.
+- The game builds from a real ROM and runs on a real device. Without a display
+  half the frames take under 14.8 ms, inside the 16.6 ms that 60 fps allows.
+- On the panel it reached 45.5 fps, because the game waited for each picture to
+  be sent. `patches/present-thread.patch` moves that to a second thread, so the
+  panel skips pictures instead. This has only run under QEMU so far.
+- Loading pauses of 0.5 to 1.5 seconds happen on a few frames. Not yet explained.
 - The engine speed test has run on a real device: per frame, on one core, 6.3 ms
   for a 4:3 picture, 9.0 ms for widescreen and 3.9 ms for sound.
-- **Not done:** showing it on the panel, a full-screen 320x170 view, the key layout, and `.deb` packaging.
+- **Not done:** a full-screen 320x170 view, the key layout, and `.deb` packaging.
 
 ## Setup
 
@@ -40,7 +44,8 @@ Needs your own US ROM.
 
     cardputer-zero/build.sh game /path/to/smw.sfc
 
-This writes `build/smw-cardputer.tar.gz`. On the device, unpack it and run
+This first applies `patches/` to the engine in `snesrecomp/`, then writes
+`build/smw-cardputer.tar.gz`. On the device, unpack it and run
 `./run-test.sh` for the game's cost without a display, or `./run-test.sh screen`
 to show it on the panel.
 

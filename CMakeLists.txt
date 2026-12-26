@@ -54,6 +54,8 @@ endif()
 # extractor, whose PyInstaller helper cannot be cross-compiled.
 if(SNESRECOMP_SELECTED_EXECUTABLE STREQUAL "SuperMarioWorldCardputerZero")
     set(SMW_TARGET SuperMarioWorldCardputerZero)
+    # The panel accepts a picture more slowly than the game draws one.
+    add_compile_definitions(SNESRECOMP_PRESENT_THREAD=1)
     set(SMW_METADATA "${CMAKE_CURRENT_SOURCE_DIR}/title-cardputer-zero.json")
 endif()
 snesrecomp_add_game(${SMW_TARGET} TIER2 METADATA "${SMW_METADATA}"
