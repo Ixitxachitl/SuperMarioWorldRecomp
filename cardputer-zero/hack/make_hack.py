@@ -100,10 +100,10 @@ def build(project, rom, work, jobs, *more):
         '--define=-DSNESRECOMP_SDL_BACKEND=SDL2', f'--define=-DRECOMP_UI_ROOT={ROOT / "recomp-ui"}', *more)
 
 
-def screen(project, rom, work, jobs):
+def screen(project, rom, work, jobs, ran):
     """Routines that decide at run time where to return to cannot be converted.
     Find them in what was made, leave them to the interpreter, and repeat."""
-    for _ in range(4):
+    for turn in range(4):
         build(project, rom, work, jobs, '--generate-only')
         gen = project / 'src/gen'
         if gen.is_symlink():
@@ -111,9 +111,14 @@ def screen(project, rom, work, jobs):
         gen.symlink_to(work / 'game/generated')
         out = run(sys.executable, '-I', TOOLS / 'compile_list/stack_idioms.py', project, rom, '--apply',
                   stdout=subprocess.PIPE, text=True).stdout
+        waits = run(sys.executable, HERE / 'waits.py', project, rom, *(ran if not turn else []),
+                    stdout=subprocess.PIPE, text=True).stdout
         gen.unlink()
         print(out.strip().splitlines()[-1])
-        if re.search(r'^0 routine\(s\) set to interpreted', out, re.M):
+        print(waits.strip())
+        if not turn:
+            (work / 'report.txt').write_text(waits)
+        if re.search(r'^0 routine\(s\) set to interpreted', out, re.M) and re.search(r'^0 routine', waits, re.M):
             return
         run('git', '-C', project, 'add', '-A')
 
@@ -153,7 +158,7 @@ def main():
     if args.ran:
         run(sys.executable, '-I', TOOLS / 'compile_list/dyn_seed.py', project, rom, *args.ran)
     run('git', '-C', project, 'add', '-A')
-    screen(project, rom, work, args.jobs)
+    screen(project, rom, work, args.jobs, args.ran)
     build(project, rom, work, args.jobs)
 
 

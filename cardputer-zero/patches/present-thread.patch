@@ -968,10 +968,40 @@ index d286324..187f155 100644
    /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's
     * 256-wide ARGB output, pitch 256*4. */
 diff --git a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
-index 61f5a36..cb29431 100644
+index 61f5a36..b81a469 100644
 --- a/runner/src/snes/interp_bridge.c
 +++ b/runner/src/snes/interp_bridge.c
-@@ -2602,7 +2602,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -495,6 +495,7 @@ uint32_t interp_bridge_access_lead(uint16_t adr, uint32_t fallback) {
+ enum { kInterpIdlePollSlots = 8 };
+ static uint32_t s_idle_poll_pcs[kInterpIdlePollSlots];
+ static int s_idle_poll_count;
++static bool s_idle_poll_any;
+ static int s_idle_poll_now;
+ 
+ /* Execution accounting (see InterpExecutionShare). Cycles charged to
+@@ -533,11 +534,21 @@ bool interp_bridge_set_idle_poll(uint32_t pc24) {
+ }
+ 
+ void interp_bridge_clear_idle_polls(void) {
++    s_idle_poll_any = false;
+     s_idle_poll_count = 0;
+     s_idle_poll_now = 0;
+ }
+ 
++/* Every poll of work RAM counts as declared. What a replayed cycle reads is
++ * RAM or ROM, and the guards rule out all that could change it before the
++ * deadline: the CPU's writes, an IRQ, HDMA and coprocessors. */
++void interp_bridge_set_idle_poll_any(void) {
++    s_idle_poll_any = true;
++    s_idle_poll_count = kInterpIdlePollSlots;
++}
++
+ static int bridge_is_idle_poll(uint32_t pc24) {
++    if (s_idle_poll_any) return 1;
+     const uint32_t key = pc24 & 0x7FFFFFu;
+     for (int i = 0; i < s_idle_poll_count; i++)
+         if (s_idle_poll_pcs[i] == key) return 1;
+@@ -2602,7 +2613,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
      in.brkHookEnabled = true;
      g_snes_dma_edge_hook = bridge_dma_edge;
      g_snes_hdma_edge_hook = bridge_hdma_edge;
@@ -981,3 +1011,51 @@ index 61f5a36..cb29431 100644
  
      sync_cpu_to_interp(cpu, &in);
      in.k  = (uint8)((entry_pc24 >> 16) & 0xFF);
+diff --git a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
+index 214689e..5fdb78f 100644
+--- a/runner/src/snes/interp_bridge.h
++++ b/runner/src/snes/interp_bridge.h
+@@ -191,6 +191,8 @@ bool interp_bridge_run_native_pre_opcode_hooks(CpuState *cpu, uint32_t pc24,
+  * interp_bridge_clear_idle_polls(), across runs, resets and savestate loads,
+  * and is not saved. Contract: docs/IDLE_POLL.md. */
+ bool interp_bridge_set_idle_poll(uint32_t pc24);
++/* Take every poll of work RAM for one: for programs nothing is known about. */
++void interp_bridge_set_idle_poll_any(void);
+ void interp_bridge_clear_idle_polls(void);
+ 
+ /*
+diff --git a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
+index d6447f3..1fc37a5 100644
+--- a/runner/src/snes/ppu.c
++++ b/runner/src/snes/ppu.c
+@@ -1014,8 +1014,16 @@ static void PpuAdvanceMosaic(Ppu *ppu, int line) {
+   ppu->mosaicVoffset = size - ppu->mosaicVcounter;
+ }
+ 
++static bool s_no_sprite_status;
++void PpuSkipSpriteStatus(void) { s_no_sprite_status = true; }
++
+ static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
+   PPU_T0_DECL
++  /* All that is left of a line without pixels is $213E's sprite overflow. */
++  if (live && !pixels && s_no_sprite_status) {
++    if (!s_detached_line_depth) s_state_lines++;
++    return;
++  }
+   /* Frame-model and detached callers can start directly on a visible line. */
+   PpuUpdateMosaicTable(ppu);
+   PpuAdvanceMosaic(ppu, line);
+diff --git a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+index abcd585..593cebf 100644
+--- a/runner/src/snes/ppu.h
++++ b/runner/src/snes/ppu.h
+@@ -608,6 +608,9 @@ void ppu_handleVblank(Ppu* ppu);
+ void ppu_runLine(Ppu* ppu, int line);
+ /* Native image producers still need the live PPU's line/status work. Omit
+  * color rasterization only when the caller owns that line's final pixels. */
++/* For hosts whose game never reads the sprite overflow flags of $213E: the
++ * beam then does no sprite work, which the drawing repeats anyway. */
++void PpuSkipSpriteStatus(void);
+ void ppu_runLineState(Ppu* ppu, int line);
+ /* Host output intent, not guest state. Scope across BOTH CPU/beam execution
+  * and the frame-model raster callback. State-only still evaluates sprites,

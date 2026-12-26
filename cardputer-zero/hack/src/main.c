@@ -5,6 +5,9 @@
 #include "beam_frame_driver.h"
 #include "common_cpu_infra.h"
 #include "second_screen.h"
+#include "snes/interp_bridge.h"
+#include "snes/ppu.h"
+#include <stdlib.h>
 
 static const RtlGameInfo game_info = {
   .title = "smwhack",
@@ -24,6 +27,14 @@ static void after(const SnesDesktopHostFrameStats *stats) {
   SecondScreenPoll();
 }
 int main(int argc, char **argv) {
+  /* Skip through the game's wait for the next frame instead of spinning. */
+  if (!getenv("SMW_HACK_SPIN")) interp_bridge_set_idle_poll_any();
+  /* The device has no time to spare. Interrupts are taken a few instructions
+   * less exactly, and the sound processor catches up less often between the
+   * game's accesses to it, which still see it exactly up to date. */
+  setenv("SNESRECOMP_BEAM_EXACT", "0", 0);
+  setenv("SNESRECOMP_LLE_APU_FLUSH_THRESH", "4096", 0);
+  if (!getenv("SMW_HACK_SPRITE_STATUS")) PpuSkipSpriteStatus();
   static const SnesDesktopHostGame game = {
     .display_name = SNESRECOMP_GAME_NAME, .window_title = SNESRECOMP_GAME_NAME,
     .launcher_title = SNESRECOMP_GAME_NAME,

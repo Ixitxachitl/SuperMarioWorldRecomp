@@ -87,6 +87,7 @@ build_hack() {
     python3 "$here/hack/make_hack.py" "$rom" "$hack" "$name" "$work" --jobs "$jobs" ${ran[@]+"${ran[@]}"}
     pack_game "$work/smw.sfc" "$work/game" "smw-hack-$id"
     printf '%s\n%s\n' "smw-hack-$id" "$name" >"$out/smw-hack-$id/launcher-name"
+    cat "$work/report.txt"
     archive "smw-hack-$id"
 }
 

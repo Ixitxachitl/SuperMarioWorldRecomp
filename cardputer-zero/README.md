@@ -120,8 +120,9 @@ the one taken from the file name.
   slower. `./run-test.sh record` plays the game and lists such code in
   `recorded.json`. Copy that file to the PC and build again with
   `build.sh hack ROM HACK "" recorded.json`; earlier lists are kept.
-- `SNESRECOMP_BEAM_EXACT=0 ./run-test.sh play` tries less exact timing, which
-  is faster.
+- While a hack waits for the next frame, the engine skips ahead. It also takes
+  interrupts slightly less exactly than it could; `SNESRECOMP_BEAM_EXACT=1` before
+  a command turns the exact rules on, which is much slower.
 - Code for the SA-1 chip is always interpreted. ExLoROM hacks are not supported.
 
 Do not publish a converted hack: it contains the game and the hack author's work.
