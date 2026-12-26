@@ -79,7 +79,9 @@ Unpacking a newer one over it keeps saves, settings and keys.
 The keys, apart from `V`, `H`, `F` and `Esc`, are in `keybinds.ini`.
 
 A USB controller works without setup. The wider view shows more of a level
-instead of stretching it; the title screen and maps stay in their own shape.
+instead of stretching it; the title screen and maps stay in their own shape. It
+also keeps more enemies busy than a real console has time for, so in this view
+levels do not slow down as they would there. The other views do, like the console.
 
 HDMI is shown by a second program, `smw-hdmi`. Full screen pauses the desktop
 and gives small pictures straight to the display hardware, which enlarges them.

@@ -101,6 +101,7 @@ void SmwDrawPpuFrame(void) {
 #include "mods/coop/coop_simulation.h"
 
 void RunOneFrameOfGame(void) {
+  const bool was_in_level = g_ram[0x100] == 0x14;
   SmwRendererSpawnFrame();
   SmwRendererLatchFrame();
   SmwCoopPresentationLatch();
@@ -204,5 +205,12 @@ void RunOneFrameOfGame(void) {
   }
   cpu_trace_px_breadcrumb(&g_cpu, 0x2003, "after_Internal");
   SmwCoopSimulationEnd();
+#if SNESRECOMP_PRESENT_THREAD
+  /* The wider view keeps more enemies busy than the console has time for, and
+   * the game would slow down as it does there. Loading keeps its time. */
+  RtlHideSlowdown(was_in_level && g_ram[0x100] == 0x14 && g_smw_viewport.width > 256 ? 3 : 0);
+#else
+  (void)was_in_level;
+#endif
   g_first_frame_done = true;
 }
