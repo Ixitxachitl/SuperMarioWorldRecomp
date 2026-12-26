@@ -14,6 +14,7 @@ fi
 } >run.log 2>&1
 
 . ./settings.sh 2>>run.log
+use_panel >>run.log 2>&1
 configure 1 2>>run.log
 widescreen false 2>>run.log
 # The game keeps a log of every run; keep the last few.

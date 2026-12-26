@@ -8,6 +8,7 @@ cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
 if [ "${1:-}" = screen ]; then
+    use_panel
     configure 1
 else
     export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy

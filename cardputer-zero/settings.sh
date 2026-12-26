@@ -8,6 +8,27 @@ if [ ! -f .keys-installed ]; then
 fi
 [ -f config.ini ] || cp config.default.ini config.ini
 
+# Draw straight to the CardputerZero's panel. Left alone, SDL prefers a desktop
+# session when one is running, which is not on the panel. The panel's number
+# can change, so find it by its size. An SDL_VIDEODRIVER set by hand wins.
+use_panel() {
+    if [ -n "${SDL_VIDEODRIVER:-}" ]; then
+        echo "Screen: SDL_VIDEODRIVER is already $SDL_VIDEODRIVER"
+        return
+    fi
+    export SDL_VIDEODRIVER=KMSDRM
+    for modes in "${DRM_ROOT:-/sys/class/drm}"/card*-*/modes; do
+        if grep -qs '^320x170' "$modes"; then
+            connector="$(basename "$(dirname "$modes")")"
+            card="${connector%%-*}"
+            export SDL_KMSDRM_DEVICE_INDEX="${card#card}"
+            echo "Screen: panel is $connector"
+            return
+        fi
+    done
+    echo "Screen: no 320x170 panel found; SDL picks one"
+}
+
 # configure FULLSCREEN [VIEW]: VIEW 0 keeps the shape, 1 fills the screen,
 # and none leaves it as the player last had it. The game rewrites config.ini,
 # so this runs every time. Rewind is off because it saves a snapshot every few
