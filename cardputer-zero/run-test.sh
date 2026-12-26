@@ -5,13 +5,19 @@
 #   ./run-test.sh screen        on the panel, with sound
 #   ./run-test.sh screen wide   the same in real widescreen
 #   ./run-test.sh play          play it yourself; hold Esc to end and see the times
+#   ./run-test.sh record        the same, and list the code that was not converted,
+#                               to build a hack again with it
 cd "$(dirname "$0")" || exit 1
 . ./settings.sh
 frames="${FRAMES:-3000}"
 cp config.ini config.kept
 view=filled
 case " $* " in *" wide "*) view=wide ;; esac
-if [ "${1:-}" = play ]; then
+if [ "${1:-}" = record ]; then
+    rm -f recorded.json recorded.jsonl
+    export SNESRECOMP_TIER2_CAPTURE=1 SNESRECOMP_TIER2_MANIFEST="$PWD/recorded.json"
+fi
+if [ "${1:-}" = play ] || [ "${1:-}" = record ]; then
     use_panel
     configure 1
     frames=0

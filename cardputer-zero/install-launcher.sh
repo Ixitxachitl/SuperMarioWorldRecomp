@@ -4,8 +4,10 @@
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 base=/usr/share/APPLaunch
+id=smw-recomp name=SMW
+[ ! -f "$here/launcher-name" ] || { id="$(sed -n 1p "$here/launcher-name")"; name="$(sed -n 2p "$here/launcher-name")"; }
 if [ "${1:-}" = remove ]; then
-    sudo rm -f "$base/applications/smw-recomp.desktop" "$base/bin/smw-recomp" "$base/share/images/smw-recomp.png"
+    sudo rm -f "$base/applications/$id.desktop" "$base/bin/$id" "$base/share/images/$id.png"
     echo "Removed from the launcher. The game is still in $here"
     exit
 fi
@@ -21,14 +23,14 @@ exec "$here/play.sh"
 EOF
 cat >"$entry" <<EOF
 [Desktop Entry]
-Name=SMW
-Exec=$base/bin/smw-recomp
+Name=$name
+Exec=$base/bin/$id
 Terminal=false
-Icon=share/images/smw-recomp.png
+Icon=share/images/$id.png
 Type=Application
 Categories=Game;
 EOF
-sudo install -D -m 0644 "$here/icon.png" "$base/share/images/smw-recomp.png"
-sudo install -D -m 0755 "$start" "$base/bin/smw-recomp"
-sudo install -m 0644 "$entry" "$base/applications/smw-recomp.desktop"
-echo "Added SMW to the launcher."
+sudo install -D -m 0644 "$here/icon.png" "$base/share/images/$id.png"
+sudo install -D -m 0755 "$start" "$base/bin/$id"
+sudo install -m 0644 "$entry" "$base/applications/$id.desktop"
+echo "Added $name to the launcher."

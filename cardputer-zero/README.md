@@ -100,3 +100,28 @@ again then, by restarting `wireplumber` once per boot.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.
+
+## ROM hacks
+
+A hack is converted to a program of its own, like the game. It needs your own
+unchanged US ROM and the hack, as a `.bps` or `.ips` patch or an already patched
+`.sfc`:
+
+    cardputer-zero/build.sh hack /path/to/smw.sfc "/path/to/My Hack.bps"
+
+This writes `build/smw-hack-my-hack.tar.gz`, with its own folder, saves,
+settings and launcher entry on the device. A name after the hack's path replaces
+the one taken from the file name.
+
+- The engine runs a hack step by step like the console, as nothing can be assumed
+  about its code. That takes more time than the game itself does, there is no
+  wider view, and big hacks may not reach full speed.
+- Code that the converter does not find runs in the engine's interpreter, which is
+  slower. `./run-test.sh record` plays the game and lists such code in
+  `recorded.json`. Copy that file to the PC and build again with
+  `build.sh hack ROM HACK "" recorded.json`; earlier lists are kept.
+- `SNESRECOMP_BEAM_EXACT=0 ./run-test.sh play` tries less exact timing, which
+  is faster.
+- Code for the SA-1 chip is always interpreted. ExLoROM hacks are not supported.
+
+Do not publish a converted hack: it contains the game and the hack author's work.

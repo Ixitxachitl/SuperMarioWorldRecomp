@@ -3,6 +3,9 @@
 #   build.sh bench               engine speed test, no ROM needed
 #   build.sh game /path/smw.sfc  build and pack the game, from your own US ROM
 #   build.sh pack /path/smw.sfc  pack an already built game again
+#   build.sh hack /path/smw.sfc /path/hack.bps [NAME [RECORDED]]
+#                                convert a ROM hack; HACK may be a patched .sfc,
+#                                RECORDED is what "run-test.sh record" made
 # Output goes to cardputer-zero/build/ (ignored by git).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -40,11 +43,12 @@ build_game() {
 }
 
 # One folder to copy to the device. It holds the ROM: keep it private.
+# pack_game ROM BUILT_GAME FOLDER_NAME
 pack_game() {
-    local pack="$out/smw-cardputer"
+    local pack="$out/$3" built="$2"
     rm -rf "$pack"
-    mkdir -p "$pack"
-    cp "$out/game/SuperMarioWorldCardputerZero" "$here/run-test.sh" "$here/play.sh" \
+    mkdir -p "$pack/mods/preloaded"
+    cp "$built/SuperMarioWorldCardputerZero" "$here/run-test.sh" "$here/play.sh" \
         "$here/settings.sh" "$here/keybinds.default.ini" \
         "$here/install-launcher.sh" "$here/hdmi-sound.sh" "$here/hdmi-screen.sh" "$here/icon.png" "$pack/"
     # Shows the pictures on an HDMI screen. A small program of its own.
@@ -52,13 +56,38 @@ pack_game() {
         "$here/hdmi_view.c" "$here/hdmi_direct.c" "$here/hdmi_wayland.c" "$here"/wayland/*.c -o "$pack/smw-hdmi" \
         $(PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --cflags --libs sdl2 wayland-client libdrm)
     aarch64-linux-gnu-strip "$pack/smw-hdmi"
-    cp -r "$out/game/assets" "$out/game/mods" "$pack/"
+    cp -r "$built/assets" "$pack/"
+    [ ! -d "$built/mods" ] || cp -r "$built/mods" "$pack/"
     cp "$1" "$pack/smw.sfc"
     aarch64-linux-gnu-strip "$pack/SuperMarioWorldCardputerZero"
     # settings.sh adjusts it. A new name, so an update keeps changed settings.
     sed 's/^IgnoreAspectRatio = .*/IgnoreAspectRatio = 1/' "$root/config.ini" >"$pack/config.default.ini"
-    tar -C "$out" -czf "$out/smw-cardputer.tar.gz" smw-cardputer
-    echo "Built $out/smw-cardputer.tar.gz"
+}
+archive() {
+    tar -C "$out" -czf "$out/$1.tar.gz" "$1"
+    echo "Built $out/$1.tar.gz"
+}
+
+# A hack is converted like the game itself, with less known about it.
+build_hack() {
+    local rom hack name id
+    rom="$(realpath -e "$1")"
+    hack="$(realpath -e "$2")"
+    name="${3:-$(basename "$hack" | sed 's/\.[^.]*$//; s/[^A-Za-z0-9.]/ /g; s/  */ /g')}"
+    name="$(printf %s "$name" | tr -d '"\\')"
+    id="$(printf %s "$name" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//')"
+    [ -n "$id" ] || { echo "Give the hack a name with letters or digits." >&2; exit 1; }
+    patch_engine
+    local work="$out/hacks/$id" ran=()
+    if [ -n "${4:-}" ]; then
+        mkdir -p "$work"
+        cp "$4" "$work/ran-$(sha256sum "$4" | cut -c1-12).json"
+    fi
+    for file in "$work"/ran-*.json; do [ ! -f "$file" ] || ran+=(--ran "$file"); done
+    python3 "$here/hack/make_hack.py" "$rom" "$hack" "$name" "$work" --jobs "$jobs" ${ran[@]+"${ran[@]}"}
+    pack_game "$work/smw.sfc" "$work/game" "smw-hack-$id"
+    printf '%s\n%s\n' "smw-hack-$id" "$name" >"$out/smw-hack-$id/launcher-name"
+    archive "smw-hack-$id"
 }
 
 case "${1:-}" in
@@ -71,10 +100,14 @@ bench)
 game | pack)
     rom="$(realpath -e "${2:?give the path to your ROM}")"
     [ "$1" = pack ] || build_game "$rom"
-    pack_game "$rom"
+    pack_game "$rom" "$out/game" smw-cardputer
+    archive smw-cardputer
+    ;;
+hack)
+    build_hack "${2:?give the path to your original ROM}" "${3:?give the path to the hack}" "${4:-}" "${5:-}"
     ;;
 *)
-    sed -n '2,6s/^# \{0,1\}//p' "$0"
+    sed -n '2,10s/^# \{0,1\}//p' "$0"
     exit 2
     ;;
 esac

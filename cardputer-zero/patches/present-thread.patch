@@ -158,7 +158,7 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..6b48fb7 100644
+index 1c3b3fa..bf70953 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
@@ -837,7 +837,7 @@ index 1c3b3fa..6b48fb7 100644
 +  } else if (event->key.keysym.sym == SDLK_v && down && !event->key.repeat) {
 +    bool filled = g_config.ignore_aspect_ratio && !g_config.wide_view;
 +    g_config.ignore_aspect_ratio = !filled && !g_config.wide_view;
-+    g_config.wide_view = filled;
++    g_config.wide_view = filled && g_game->detach_frame; /* only a title that draws can */
 +    g_config_dirty = true;
 +  } else if (down && !event->key.repeat && g_game->key_pressed) {
 +    return g_game->key_pressed(event->key.keysym.sym);
@@ -967,3 +967,17 @@ index d286324..187f155 100644
    void (*prepare_frame)(int drawable_w, int drawable_h, int *frame_w, int *frame_h);
    /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's
     * 256-wide ARGB output, pitch 256*4. */
+diff --git a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
+index 61f5a36..cb29431 100644
+--- a/runner/src/snes/interp_bridge.c
++++ b/runner/src/snes/interp_bridge.c
+@@ -2602,7 +2602,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+     in.brkHookEnabled = true;
+     g_snes_dma_edge_hook = bridge_dma_edge;
+     g_snes_hdma_edge_hook = bridge_hdma_edge;
+-    const int wlog_state_sync = getenv("SNESRECOMP_WLOG_STATE") != NULL;
++    static int wlog_state_sync = -1; /* asked thousands of times a frame */
++    if (wlog_state_sync < 0) wlog_state_sync = getenv("SNESRECOMP_WLOG_STATE") != NULL;
+ 
+     sync_cpu_to_interp(cpu, &in);
+     in.k  = (uint8)((entry_pc24 >> 16) & 0xFF);
