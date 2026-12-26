@@ -18,11 +18,13 @@ enum {
   kSecondScreenBuffer = kSecondScreenMaxWidth * kSecondScreenMaxHeight * 4,
   kSecondScreenSize = kSecondScreenHeader + 3 * kSecondScreenBuffer,
 };
-enum { kSecondScreen_Opening, kSecondScreen_Showing };
 typedef struct SecondScreenShared {
-  _Atomic uint32_t middle, state, stop;
+  _Atomic uint32_t middle, stop;
+  _Atomic uint32_t wanted;   /* 0: hidden. Else a new number each time it is to appear */
+  _Atomic uint32_t showing;  /* the last such number that a picture appeared for */
   _Atomic uint32_t windowed; /* 1: a window on the desktop */
-  _Atomic uint32_t shown; /* counts pictures, so that a stuck screen is noticed */
+  _Atomic uint32_t sound;    /* 1: the game's sound goes there too */
+  _Atomic uint32_t sent, shown; /* count pictures, so that a stuck screen is noticed */
   uint32_t back;  /* the game's */
   uint32_t front; /* the helper's; a later helper goes on with it */
   struct { uint32_t width, height, aspect_width, aspect_height; } pictures[3];
@@ -31,8 +33,9 @@ static inline uint32_t *SecondScreenPixels(SecondScreenShared *s, uint32_t buffe
   return (uint32_t *)((uint8_t *)s + kSecondScreenHeader + (size_t)buffer * kSecondScreenBuffer);
 }
 
-/* On the game thread; false when the key means nothing here. H goes from the panel to both to HDMI; F puts HDMI in a
- * window on the desktop there, or back to full screen. */
+/* On the game thread; false when the key means nothing here. H goes from the
+ * panel to both to HDMI; F puts HDMI in a window on the desktop there, or back
+ * to full screen. */
 bool SecondScreenKey(int key);
 /* Once per frame, on the game thread: goes back to the panel when HDMI fails. */
 void SecondScreenPoll(void);

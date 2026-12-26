@@ -37,6 +37,10 @@ echo "$before $after" | awk '{ b = $3 - $1; i = $4 - $2; if (b + i) printf "Befo
 speeds() { cat "$cpu/stats/time_in_state" 2>/dev/null; }
 speeds >speeds.txt
 before="$(busy)"
+memory() { awk '/^(MemAvailable|SwapFree|CmaFree):/ { printf " %s %d MB", $1, $2 / 1024 }' /proc/meminfo; }
+swapped() { awk '/^pswp/ { n += $2 } END { print n + 0 }' /proc/vmstat; }
+memory_before="$(memory)"
+swapped_before="$(swapped)"
 [ "$frames" = 0 ] || export SNESRECOMP_RUN_FRAMES="$frames"
 SNESRECOMP_FRAME_TIMING="$PWD/timing.csv" \
     ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >run.log 2>&1
@@ -46,6 +50,8 @@ echo "$before $after" | awk '{ b = $3 - $1; i = $4 - $2; if (b + i) printf "Duri
 speeds | awk 'NR == FNR { was[$1] = $2; next } { used[$1] = $2 - was[$1]; all += used[$1] }
 END { if (!all) exit; printf "Time at each speed:"; for (f in used) if (used[f]) printf " %d MHz %.0f%%", f / 1000, 100 * used[f] / all; print "" }' speeds.txt -
 rm -f speeds.txt
+sh ./hdmi-sound.sh off >>run.log 2>&1
+echo "Memory before:$memory_before, after:$(memory), pages swapped: $(($(swapped) - swapped_before))"
 throttled="$(vcgencmd get_throttled 2>/dev/null)" && echo "Slowed by heat or power: $throttled (0x0 means never)"
 # A test does not change the view the player chose.
 if [ "$frames" = 0 ]; then rm -f config.kept; else mv config.kept config.ini; fi
@@ -54,7 +60,7 @@ if [ ! -s timing.csv ]; then
     grep -v '^{"snesrecomp' run.log | tail -n 25
     exit 1
 fi
-grep -E '^Renderer:|^Display:|^HDMI:|SDL init ok' run.log
+grep -E '^Renderer:|^Display:|^HDMI|SDL init ok' run.log
 sed -n 's/^Sound:.*"underrun_events":\([0-9]*\).*"stretch_frames":\([0-9]*\).*"recoveries":\([0-9]*\).*/Sound: ran dry \1 times, \2 samples stretched, \3 restarts/p' run.log
 awk -F, '
 NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }

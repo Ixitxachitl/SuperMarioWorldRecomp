@@ -28,5 +28,7 @@ if [ "$code" -ne 0 ] && grep -q 'audio device open FAILED' run.log; then
     SDL_AUDIODRIVER=dummy ./SuperMarioWorldCardputerZero --no-launcher --rom smw.sfc >>run.log 2>&1
     code=$?
 fi
+# In case the game did not get to it.
+sh ./hdmi-sound.sh off >>run.log 2>&1
 echo "stopped with code $code" >>run.log
 exit "$code"

@@ -17,8 +17,8 @@ enum { kPanel, kHdmi, kBoth };
 static int mode;             /* the game thread's */
 static pid_t helper;
 static int memory = -1, countdown, stuck;
-static uint32_t last_shown;
-static bool announced;
+static uint32_t last_shown, last_sent, appearances;
+static bool announced;       /* it has appeared, and the player was told */
 static char connector[288];  /* its directory */
 static SecondScreenShared *shared;
 /* What the drawing thread reads. */
@@ -60,7 +60,7 @@ static bool helper_gone(void) {
   helper = 0;
   return true;
 }
-/* Waits a moment for a helper told to stop, then ends it. */
+/* Waits a moment for the helper to stop, then ends it. */
 static void stop_helper(void) {
   if (!helper) return;
   atomic_store(&shared->stop, 1);
@@ -89,7 +89,6 @@ static bool start_helper(void) {
   }
   if (!registered) registered = !atexit(stop_helper);
   atomic_store(&shared->stop, 0);
-  atomic_store(&shared->state, kSecondScreen_Opening);
 
   char program[512];
   ssize_t length = readlink("/proc/self/exe", program, sizeof(program) - 16);
@@ -126,31 +125,42 @@ static bool start_helper(void) {
   return !error;
 }
 
+static void say_screen(void) {
+  snes_osd_push(mode == kPanel ? "Screen: built-in" : mode == kBoth ? "Screen: both" : "Screen: HDMI", 1500);
+}
+static void leave_hdmi(void) {
+  send_to(kPanel);
+  atomic_store(&shared->sound, 0);
+  atomic_store(&shared->wanted, 0);
+}
 static void next_screen(void) {
-  if (mode == kBoth) {
-    send_to(kHdmi);
+  if (mode == kPanel) {
+    if (!find_connector()) {
+      snes_osd_push("No HDMI screen found", 2500);
+      return;
+    }
+    /* The helper stays, hidden, so that only the first time takes a while. */
+    if (helper && atomic_load(&shared->stop)) stop_helper();
+    if (helper_gone() && !start_helper()) {
+      snes_osd_push("HDMI did not start", 2500);
+      return;
+    }
+    if (!++appearances) ++appearances;
+    atomic_store(&shared->wanted, appearances);
+    countdown = stuck = 0;
     announced = false;
-    return;
+    send_to(kBoth); /* first, so that the panel stays on while HDMI opens */
+    snes_osd_push("Opening HDMI...", 1500);
+  } else if (!announced) {
+    return; /* still opening: another press would only undo the first */
+  } else if (mode == kBoth) {
+    send_to(kHdmi);
+    atomic_store(&shared->sound, 1);
+    say_screen();
+  } else {
+    leave_hdmi();
+    say_screen();
   }
-  if (mode == kHdmi) {
-    send_to(kPanel);
-    atomic_store(&shared->stop, 1);
-    snes_osd_push("Screen: built-in", 1500);
-    return;
-  }
-  if (!find_connector()) {
-    snes_osd_push("No HDMI screen found", 2500);
-    return;
-  }
-  stop_helper();
-  if (!start_helper()) {
-    snes_osd_push("HDMI did not start", 2500);
-    return;
-  }
-  countdown = stuck = 0;
-  announced = false;
-  send_to(kBoth); /* first, so that the panel stays on while HDMI opens */
-  snes_osd_push("Opening HDMI...", 1500);
 }
 bool SecondScreenKey(int key) {
   if (key == 'h') {
@@ -170,21 +180,24 @@ void SecondScreenPoll(void) {
     if (helper) (void)helper_gone();
     return;
   }
-  const bool showing = atomic_load(&shared->state) == kSecondScreen_Showing;
+  const bool showing = atomic_load(&shared->showing) == appearances;
   atomic_store(&alone, mode == kHdmi && showing);
   if (showing && !announced) {
     announced = true;
-    snes_osd_push(mode == kHdmi ? "Screen: HDMI" : "Screen: both", 1500);
+    say_screen();
   }
   if (--countdown > 0) return;
   countdown = 30;
+  if (!showing) snes_osd_push("Opening HDMI...", 1500);
   /* Without this a sleeping monitor would leave both screens dark. */
-  const uint32_t shown = atomic_load(&shared->shown);
-  stuck = shown == last_shown ? stuck + 1 : 0;
+  const uint32_t shown = atomic_load(&shared->shown), sent = atomic_load(&shared->sent);
+  stuck = shown == last_shown && sent != last_sent ? stuck + 1 : 0;
   last_shown = shown;
-  if (helper_gone() || !connected(connector) || stuck > (showing ? 4 : 20)) {
-    send_to(kPanel);
-    if (helper) atomic_store(&shared->stop, 1);
+  last_sent = sent;
+  const bool gone = helper_gone(), tired = stuck > (showing ? 4 : 20);
+  if (gone || tired || !connected(connector)) {
+    leave_hdmi();
+    if (tired) atomic_store(&shared->stop, 1); /* a new one may do better */
     snes_osd_push(showing ? "HDMI stopped" : "HDMI did not open", 2500);
   }
 }
@@ -199,6 +212,7 @@ bool SecondScreenPicture(const uint8_t *pixels, int width, int height,
     shared->pictures[buffer].aspect_width = aspect_width;
     shared->pictures[buffer].aspect_height = aspect_height;
     shared->back = atomic_exchange(&shared->middle, buffer | kSecondScreenFresh) & 3;
+    atomic_fetch_add(&shared->sent, 1);
   }
   return !atomic_load(&alone);
 }

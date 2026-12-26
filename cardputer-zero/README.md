@@ -84,8 +84,10 @@ instead of stretching it; the title screen and maps stay in their own shape.
 HDMI is shown by a second program, `smw-hdmi`: a window when a desktop runs
 there, else the screen directly. If it stops, its window is closed or the cable
 is pulled, the game goes on with its own panel. The game reads the keyboard
-itself, so it also gets keys typed into other windows. Only tried on a PC so far. Sound
-goes wherever the system sends it.
+itself, so it also gets keys typed into other windows.
+The helper stays loaded, so only the first switch takes a moment. With HDMI
+alone, sound moves to the HDMI screen if that says it can play it
+(`hdmi-sound.sh`); otherwise it stays on the device.
 
 The archive contains the ROM and code compiled from it. Keep it to yourself: do
 not publish it or a package containing it.

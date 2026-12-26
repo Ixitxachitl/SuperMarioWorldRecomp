@@ -106,7 +106,7 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..a209139 100644
+index 1c3b3fa..ff68e66 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
@@ -184,7 +184,7 @@ index 1c3b3fa..a209139 100644
    if (g_frozen_w > 0 && g_frozen_h > 0)
      snes_ovl_upscale_frame(pixel_buffer, pitch, draw_w, draw_h,
                             (const uint32_t *)g_frozen_frame,
-@@ -3217,7 +3257,111 @@ static void ResetAudioTimeline(void) {
+@@ -3217,7 +3257,120 @@ static void ResetAudioTimeline(void) {
  #endif
  }
  
@@ -216,14 +216,23 @@ index 1c3b3fa..a209139 100644
 +#endif
 +}
 +
-+/* A long loading frame makes more sound than the queue holds: let it play. */
++/* A long loading frame makes more sound than the queue holds: let it play. When
++ * the sound system takes none for a while, go on without it instead. */
 +static void SoundWorkerPace(void) {
 +  while (SDL_AtomicGet(&g_audio_wants_machine)) SDL_Delay(1);
-+  for (int waited = 0; g_sound_worker.paced && waited < 250; ++waited) {
++  uint32_t least = UINT32_MAX;
++  uint32_t since = SDL_GetTicks();
++  while (g_sound_worker.paced) {
 +    RtlApuLock();
 +    uint32_t queued = RtlAudioQueuedNatives();
 +    RtlApuUnlock();
 +    if (queued <= HOST_AUDIO_HIGH_WATER) return;
++    if (queued < least) {
++      least = queued;
++      since = SDL_GetTicks();
++    } else if (SDL_GetTicks() - since > 150) {
++      g_sound_worker.paced = false; /* until the next frame */
++    }
 +    SDL_Delay(1);
 +  }
 +}
@@ -296,7 +305,7 @@ index 1c3b3fa..a209139 100644
    SDL_LockMutex(g_audio_mutex);
    ++g_apu_lock_depth;
  }
-@@ -3305,7 +3449,13 @@ static void SDLCALL AudioStreamCallback(
+@@ -3305,7 +3458,13 @@ static void SDLCALL AudioStreamCallback(
  #else
  static void SDLCALL AudioCallback(void *userdata, Uint8 *stream, int len) {
    (void)userdata;
@@ -310,7 +319,7 @@ index 1c3b3fa..a209139 100644
  }
  #endif
  
-@@ -3419,21 +3569,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
+@@ -3419,21 +3578,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
    }
  }
  
@@ -333,7 +342,7 @@ index 1c3b3fa..a209139 100644
    SnesDisplayViewport viewport;
    SnesDisplayAspect_ComputeViewport(width / g_present_horizontal_scale, height, output_width, output_height,
                                      SnesDisplayAspect_Clamp(g_config.display_aspect),
-@@ -3450,6 +3586,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
+@@ -3450,6 +3595,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
    g_sdl_present_rect.h = viewport.height;
    g_sdl_renderer_rect.w = width;
    g_sdl_renderer_rect.h = height;
@@ -358,7 +367,7 @@ index 1c3b3fa..a209139 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3837,455 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3846,455 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -814,7 +823,7 @@ index 1c3b3fa..a209139 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4294,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4303,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -822,7 +831,7 @@ index 1c3b3fa..a209139 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5575,6 +6179,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5575,6 +6188,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
  
    g_audio_mutex = SDL_CreateMutex();
    if (!g_audio_mutex) Die("No mutex");
@@ -832,7 +841,7 @@ index 1c3b3fa..a209139 100644
  
    if (game->create_spc_player) {
      g_spc_player = game->create_spc_player();
-@@ -5783,6 +6390,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5783,6 +6399,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
    HostObserve(SNES_HOST_SESSION,0,MonotonicSeconds(),0,-1,-1,NULL);
    double observation_iteration=0, observation_cpu=-1;
    while (running && !HeadlessCapture_Failed()) {
@@ -842,7 +851,7 @@ index 1c3b3fa..a209139 100644
      if (HostObservationEnabled()) {
        double now=MonotonicSeconds(),cpu=ThreadCpuSeconds();
        if (observation_iteration) HostObserve(SNES_HOST_ITERATION,0,now,
-@@ -5881,6 +6491,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5881,6 +6500,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -852,7 +861,7 @@ index 1c3b3fa..a209139 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6541,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6550,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }
@@ -866,7 +875,7 @@ index 1c3b3fa..a209139 100644
      if (!running)
        break;
  #if SNESRECOMP_TRACE
-@@ -6587,6 +7207,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -6587,6 +7216,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
      superfx_set_host_cost_clock(g_snes && g_snes->cart ? g_snes->cart->superfx : NULL, NULL, 0);
  #endif
    }

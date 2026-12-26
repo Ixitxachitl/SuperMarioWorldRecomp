@@ -1,38 +1,68 @@
 /* smw-hdmi: shows the game's pictures on another screen. The game starts it and
- * passes the shared memory of src/second_screen.h as a file descriptor. */
+ * passes the shared memory of src/second_screen.h as a file descriptor. On a
+ * desktop hdmi_wayland.c opens a window; without one, SDL here takes the screen. */
 #define _GNU_SOURCE
-#include "second_screen.h"
+#include "hdmi_view.h"
 #include <SDL.h>
-#include <dirent.h>
-#include <errno.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/socket.h>
-#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static pid_t game;
+bool GameWaits(SecondScreenShared *s) { return !atomic_load(&s->stop) && getppid() == game; }
+bool TakePicture(SecondScreenShared *s) {
+  if (!(atomic_load(&s->middle) & kSecondScreenFresh)) return false;
+  s->front = atomic_exchange(&s->middle, s->front) & 3;
+  return true;
+}
+Area FitPicture(const SecondScreenShared *s, int width, int height) {
+  const double across = s->pictures[s->front].aspect_width, down = s->pictures[s->front].aspect_height;
+  const double shape = across > 0 && down > 0 ? across / down : 4.0 / 3;
+  Area to = {0, 0, width, height};
+  if (width > height * shape) to.width = (int)(height * shape + 0.5);
+  else to.height = (int)(width / shape + 0.5);
+  if (to.width < 1) to.width = 1;
+  if (to.height < 1) to.height = 1;
+  to.x = (width - to.width) / 2;
+  to.y = (height - to.height) / 2;
+  return to;
+}
+static pid_t sound_script;
+static bool sound_here;
+static void start_sound_script(bool here) {
+  char program[512], number[16];
+  const ssize_t length = readlink("/proc/self/exe", program, sizeof(program) - 20);
+  sound_here = here;
+  if (length <= 0) return;
+  program[length] = 0;
+  char *slash = strrchr(program, '/');
+  strcpy(slash ? slash + 1 : program, "hdmi-sound.sh");
+  snprintf(number, sizeof(number), "%d", (int)game);
+  fflush(stdout);
+  sound_script = fork();
+  if (!sound_script) {
+    execl("/bin/sh", "sh", program, here ? "on" : "off", number, (char *)NULL);
+    _exit(127);
+  }
+}
+void FollowSound(SecondScreenShared *s) {
+  /* One at a time, so that on and off cannot overtake each other. */
+  if (sound_script > 0 && waitpid(sound_script, NULL, WNOHANG) == 0) return;
+  sound_script = 0;
+  const bool here = atomic_load(&s->sound);
+  if (here != sound_here) start_sound_script(here);
+}
 
 static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *picture, *enlarged;
 static int picture_width, picture_height;
-static int window_width, window_height;
 enum { kEnlarge = 2 };
-/* A desktop enlarges a smaller full-screen picture itself, often in the display
- * hardware. Drawing all of 1920x1080 here is too much for a CardputerZero. */
-static Uint32 fullscreen = SDL_WINDOW_FULLSCREEN_DESKTOP;
-static void choose_fullscreen(int display, const char *driver) {
-  const SDL_DisplayMode wanted = {.w = 1280, .h = 720};
-  SDL_DisplayMode mode, desktop;
-  if (strcmp(driver, "wayland") || SDL_GetDesktopDisplayMode(display, &desktop) || desktop.h <= 720 ||
-      desktop.w * 9 != desktop.h * 16 || !SDL_GetClosestDisplayMode(display, &wanted, &mode) ||
-      mode.w != 1280 || mode.h != 720 || SDL_SetWindowDisplayMode(window, &mode)) return;
-  fullscreen = SDL_WINDOW_FULLSCREEN;
-}
 
 /* SDL reports a picture that did not reach the screen only in its log. */
 static bool failed;
@@ -42,57 +72,22 @@ static void SDLCALL on_log(void *unused, int category, SDL_LogPriority priority,
   if (category == SDL_LOG_CATEGORY_VIDEO && priority >= SDL_LOG_PRIORITY_ERROR) failed = true;
   if (lines < 20) { ++lines; printf("HDMI: %s\n", message); }
 }
-static bool answers(const char *directory, const char *name) {
-  struct sockaddr_un address = {.sun_family = AF_UNIX};
-  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", directory, name) >=
-      (int)sizeof(address.sun_path)) return false;
-  const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (s < 0) return false;
-  const bool yes = !connect(s, (struct sockaddr *)&address, sizeof(address));
-  if (!yes) printf("HDMI: %s: %s\n", name, strerror(errno));
-  close(s);
-  return yes;
-}
-/* A service or an SSH login is not told about the desktop. Its socket is there
- * all the same, perhaps next to one left by a desktop that has ended. */
-static void find_desktop(void) {
-  const char *runtime = getenv("XDG_RUNTIME_DIR");
-  if (getenv("WAYLAND_DISPLAY")) return;
-  DIR *d = runtime ? opendir(runtime) : NULL;
-  bool found = false;
-  if (d) {
-    struct dirent *e;
-    while (!found && (e = readdir(d)))
-      if (!strncmp(e->d_name, "wayland-", 8) && !strstr(e->d_name, ".lock") && answers(runtime, e->d_name)) {
-        setenv("WAYLAND_DISPLAY", e->d_name, 1);
-        found = true;
-      }
-    closedir(d);
-  }
-  if (!found) printf("HDMI: no desktop answers in %s\n", runtime ? runtime : "(no XDG_RUNTIME_DIR)");
-}
-static bool open_with(const char *driver, bool windowed) {
+static bool open_with(const char *driver) {
   if (SDL_VideoInit(driver)) {
     printf("HDMI: %s: %s\n", driver, SDL_GetError());
     return false;
   }
-  /* The largest screen: the panel may be one of the desktop's. */
   int chosen = -1, most = 0;
   SDL_Rect area = {0, 0, 0, 0};
   for (int i = 0; i < SDL_GetNumVideoDisplays(); ++i) {
     SDL_Rect r;
     if (!SDL_GetDisplayBounds(i, &r) && r.w * r.h > most) { chosen = i; most = r.w * r.h; area = r; }
   }
-  /* Half the screen's height, in the wide view's shape. */
-  window_height = area.h / 2;
-  window_width = window_height * 32 / 17;
   if (chosen >= 0 && !(area.w == 320 && area.h == 170))
     window = SDL_CreateWindow("Super Mario World", SDL_WINDOWPOS_CENTERED_DISPLAY(chosen),
-                              SDL_WINDOWPOS_CENTERED_DISPLAY(chosen), window_width, window_height,
-                              SDL_WINDOW_RESIZABLE);
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(chosen), area.w, area.h,
+                              SDL_WINDOW_FULLSCREEN_DESKTOP);
   if (window) {
-    choose_fullscreen(chosen, driver);
-    if (!windowed) SDL_SetWindowFullscreen(window, fullscreen);
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
   }
@@ -105,16 +100,13 @@ static bool open_with(const char *driver, bool windowed) {
   }
   SDL_RendererInfo info;
   SDL_GetRendererInfo(renderer, &info);
-  int width = 0, height = 0;
-  SDL_GetRendererOutputSize(renderer, &width, &height);
-  printf("HDMI: %s, %s, %dx%d on %dx%d\n", driver, info.name, width, height, area.w, area.h);
-  SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
+  printf("HDMI: %s, %s, %dx%d\n", driver, info.name, area.w, area.h);
+  SDL_ShowCursor(SDL_DISABLE);
   SDL_DisableScreenSaver();
   return true;
 }
 static bool take_picture(SecondScreenShared *s) {
-  if (!(atomic_load(&s->middle) & kSecondScreenFresh)) return false;
-  s->front = atomic_exchange(&s->middle, s->front) & 3;
+  if (!TakePicture(s)) return false;
   const int width = (int)s->pictures[s->front].width, height = (int)s->pictures[s->front].height;
   if (width <= 0 || height <= 0 || width > kSecondScreenMaxWidth || height > kSecondScreenMaxHeight)
     return false;
@@ -142,14 +134,8 @@ static bool take_picture(SecondScreenShared *s) {
 static void show(const SecondScreenShared *s) {
   int width, height;
   if (!picture || SDL_GetRendererOutputSize(renderer, &width, &height)) return;
-  const double aspect_width = s->pictures[s->front].aspect_width;
-  const double aspect_height = s->pictures[s->front].aspect_height;
-  const double shape = aspect_width > 0 && aspect_height > 0 ? aspect_width / aspect_height : 4.0 / 3;
-  SDL_Rect to = {0, 0, width, height};
-  if (width > height * shape) to.w = (int)(height * shape + 0.5);
-  else to.h = (int)(width / shape + 0.5);
-  to.x = (width - to.w) / 2;
-  to.y = (height - to.h) / 2;
+  const Area area = FitPicture(s, width, height);
+  const SDL_Rect to = {area.x, area.y, area.width, area.height};
   SDL_Texture *from = picture;
   if (enlarged && !SDL_SetRenderTarget(renderer, enlarged)) {
     SDL_RenderCopy(renderer, picture, NULL, NULL);
@@ -161,61 +147,53 @@ static void show(const SecondScreenShared *s) {
   SDL_RenderCopy(renderer, from, NULL, &to);
   SDL_RenderPresent(renderer);
 }
-int main(int argc, char **argv) {
-  setvbuf(stdout, NULL, _IOLBF, 0);
-  if (argc != 2) return fprintf(stderr, "The game starts this program itself: press H there.\n"), 2;
-  const pid_t game = getppid();
-  prctl(PR_SET_PDEATHSIG, SIGTERM);
-  SecondScreenShared *s = mmap(NULL, kSecondScreenSize, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
-  if (s == MAP_FAILED) return perror("HDMI"), 1;
-  if (s->front > 2) return 1;
+/* 1: this screen cannot be used. */
+static int run_alone(SecondScreenShared *s) {
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1"); /* SIGTERM ends it at once */
   SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2"); /* the device's own; others if it is missing */
   SDL_LogSetOutputFunction(on_log, NULL);
-  find_desktop();
-  bool windowed = atomic_load(&s->windowed);
-  if (!(getenv("WAYLAND_DISPLAY") && open_with("wayland", windowed)) &&
-      !(getenv("DISPLAY") && open_with("x11", windowed)) && !open_with("KMSDRM", false)) return 1;
-  setpriority(PRIO_PROCESS, 0, 5); /* the game and its sound come first */
-  bool shown = false;
-  unsigned pictures = 0, busy = 0;
-  Uint32 since = SDL_GetTicks();
-  int code = 0;
-  while (!atomic_load(&s->stop) && getppid() == game) {
+  if (!(getenv("DISPLAY") && open_with("x11")) && !open_with("KMSDRM")) return 1;
+  bool shown = false, quit = false;
+  uint32_t wanted;
+  /* Hidden means gone here: nothing else could use the screen meanwhile. */
+  while (!quit && GameWaits(s) && (wanted = atomic_load(&s->wanted))) {
+    FollowSound(s);
     SDL_Event event;
-    bool redraw = false, quit = false;
+    bool redraw = false;
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_QUIT) quit = true;
       if (event.type == SDL_WINDOWEVENT) redraw = true;
     }
-    if (quit) break;
-    if (windowed != (bool)atomic_load(&s->windowed)) {
-      windowed = !windowed;
-      SDL_SetWindowFullscreen(window, windowed ? 0 : fullscreen);
-      if (windowed) SDL_SetWindowSize(window, window_width, window_height);
-      SDL_ShowCursor(windowed ? SDL_ENABLE : SDL_DISABLE);
-      redraw = true;
+    if (!take_picture(s) && !(redraw && shown)) {
+      SDL_Delay(2);
+      continue;
     }
-    if (take_picture(s) || (redraw && shown)) {
-      const Uint32 before = SDL_GetTicks();
-      failed = false;
-      show(s);
-      busy += SDL_GetTicks() - before;
-      ++pictures;
-      if (failed) {
-        /* Something else, such as a desktop, holds this screen. */
-        if (!shown) { code = 1; break; }
-        SDL_Delay(10);
-        continue; /* not counted, so the game goes back to its panel */
-      }
-      atomic_fetch_add(&s->shown, 1);
-      if (!shown) { shown = true; atomic_store(&s->state, kSecondScreen_Showing); }
-    } else SDL_Delay(2);
+    failed = false;
+    show(s);
+    if (failed) {
+      /* Something else, such as a desktop, holds this screen. */
+      if (!shown) return 1;
+      SDL_Delay(10);
+      continue; /* not counted, so the game goes back to its panel */
+    }
+    shown = true;
+    atomic_fetch_add(&s->shown, 1);
+    atomic_store(&s->showing, wanted);
   }
-  since = SDL_GetTicks() - since;
-  if (pictures && since)
-    printf("HDMI: %u pictures, %.1f a second, %.1f ms each\n", pictures, pictures * 1000.0 / since,
-           (double)busy / pictures);
   SDL_Quit();
+  return 0;
+}
+int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  if (argc != 2) return fprintf(stderr, "The game starts this program itself: press H there.\n"), 2;
+  game = getppid();
+  prctl(PR_SET_PDEATHSIG, SIGTERM);
+  SecondScreenShared *s = mmap(NULL, kSecondScreenSize, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[1]), 0);
+  if (s == MAP_FAILED) return perror("HDMI"), 1;
+  if (s->front > 2) return 1;
+  setpriority(PRIO_PROCESS, 0, 5); /* the game and its sound come first */
+  const int code = RunOnDesktop(s) ? 0 : run_alone(s);
+  if (sound_script > 0) waitpid(sound_script, NULL, 0);
+  if (sound_here) start_sound_script(false); /* it goes on by itself */
   return code;
 }
