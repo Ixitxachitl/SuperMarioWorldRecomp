@@ -125,6 +125,9 @@ the one taken from the file name.
 - While a hack waits for the next frame, the engine skips ahead. It also takes
   interrupts slightly less exactly than it could; `SNESRECOMP_BEAM_EXACT=1` before
   a command turns the exact rules on, which is much slower.
+- While a hack sends music to the sound chip, the engine goes straight to the
+  chip's next answer instead of asking thousands of times a frame. The result is
+  the same to the clock; `SNESRECOMP_PORT_WAIT=0` turns it off for comparison.
 - Code for the SA-1 chip is always interpreted. ExLoROM hacks are not supported.
 
 Do not publish a converted hack: it contains the game and the hack author's work.

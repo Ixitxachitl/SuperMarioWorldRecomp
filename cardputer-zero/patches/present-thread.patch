@@ -71,7 +71,7 @@ index 511cc0c..afb9a42 100644
  /* Rollback: the refresh tax carries a sub-scanline remainder and a high-water
   * mark across frames, and both decide how many cycles the NEXT block is
 diff --git a/runner/src/common_rtl.c b/runner/src/common_rtl.c
-index 26a360e..c64151e 100644
+index 26a360e..d6b6c03 100644
 --- a/runner/src/common_rtl.c
 +++ b/runner/src/common_rtl.c
 @@ -268,10 +268,30 @@ double RtlLastFramePeriods(void) {
@@ -126,7 +126,55 @@ index 26a360e..c64151e 100644
    if (reg == 0x2118) {
      /* A 16-bit store to the VRAM data port is two byte writes on the bus,
       * $2118 then $2119, which is how the interpreter performs it. WriteReg
-@@ -2703,11 +2726,33 @@ static void rtl_apu_master_sync_locked(void) {
+@@ -2696,18 +2719,79 @@ static void rtl_apu_master_sync_locked(void) {
+               (unsigned long long)g_cpu.master_cycles, (unsigned long long)g_snes->apu->portClock,
+               (unsigned long long)rtl_apu_read_last(), g_snes->apu->outPorts[0], g_snes->apu->spc->pc); }
+   g_snes->apu->holdTarget = rtl_apu_read_last();
+-  if (!apu_runThroughCycle(g_snes->apu, g_snes->apu->holdTarget, 1u << 22))
++  if (!apu_runThroughCycle(g_snes->apu, g_snes->apu->holdTarget, 1u << 22)) {
+     fprintf(stderr, "[apu] CPU-port master-clock sync timed out\n");
+-  g_snes->apu->holdTarget = rtl_apu_read_last();
++    g_snes->apu->holdTarget = rtl_apu_read_last(); /* it may have been re-anchored */
++  }
++}
++
++/* The last SPC cycle a poll's round lets run: its instruction syncs the SPC at
++ * its start (bridge_apu_flush_now) and again at its access. */
++static uint64_t rtl_apu_poll_target(uint64_t start, uint32_t lead) {
++  const uint64_t now = g_cpu.master_cycles;
++  const uint32_t usual = s_apu_lead;
++  g_cpu.master_cycles = start;
++  uint64_t target = rtl_apu_read_last();
++  s_apu_lead = lead;
++  const uint64_t access = rtl_apu_read_last();
++  s_apu_lead = usual;
++  g_cpu.master_cycles = now;
++  return access > target ? access : target;
++}
++unsigned RtlApuPollAhead(uint16 port, uint8 value, uint64_t start, uint32_t lead,
++                         uint32_t round, unsigned rounds) {
++  if (!rounds || !rtl_apu_master_clock() || s_guest_scope_active || s_apu_read_observer_count) return 0;
++  Apu *apu = g_snes->apu;
++  uint64_t seen;
++  unsigned same = rounds;
++  RtlApuLock();
++  if (apu->outPorts[port & 3] != value) {
++    same = 0;
++  } else if (apu_runUntilPortChange(apu, port & 3, value, rtl_apu_poll_target(start + (uint64_t)rounds * round, lead), &seen)) {
++    /* The first round that lets the opcode run reads the new value. About 21
++     * master clocks are an SPC cycle; start near it. */
++    const uint64_t from = rtl_apu_poll_target(start, lead);
++    uint64_t first = seen > from ? (seen - from) * 21u / round : 1;
++    if (first < 1) first = 1;
++    if (first > rounds) first = rounds;
++    while (first > 1 && rtl_apu_poll_target(start + (first - 1) * round, lead) >= seen) first--;
++    while (first < rounds && rtl_apu_poll_target(start + first * round, lead) < seen) first++;
++    same = (unsigned)first - 1;
++  }
++  apu->holdTarget = rtl_apu_poll_target(start + (uint64_t)same * round, lead);
++  RtlApuUnlock();
++  return same;
+ }
  
  /* The same at a frame end. RtlRunFrame has already included any render-owned
   * idle tail in master time; do not add another frame budget here. */
@@ -163,7 +211,7 @@ index 26a360e..c64151e 100644
  }
  
  /* A CPU read of an APU port: sync to that access's own clock. */
-@@ -2915,12 +2960,12 @@ static void rtl_sync_apu_frame_boundary(void) {
+@@ -2915,12 +2999,12 @@ static void rtl_sync_apu_frame_boundary(void) {
      extern uint64_t snesrecomp_host_now_ns(void);
      _t0 = snesrecomp_host_now_ns();
    }
@@ -180,7 +228,7 @@ index 26a360e..c64151e 100644
    uint64_t before = g_snes->apu->portClock;
    /* RtlRunFrame has already incremented snes_frame_counter. This is the exact
 diff --git a/runner/src/common_rtl.h b/runner/src/common_rtl.h
-index ecd58d6..515482f 100644
+index ecd58d6..413469b 100644
 --- a/runner/src/common_rtl.h
 +++ b/runner/src/common_rtl.h
 @@ -63,6 +63,11 @@ bool rtl_apu_frame_timeline_active(void);
@@ -195,7 +243,20 @@ index ecd58d6..515482f 100644
  bool rtl_apu_extended_frame_timing(void);
  void rtl_apu_snapshot_pacing(uint64_t *frame_start_master, uint8_t *frame_time_valid);
  void rtl_apu_restore_pacing(uint64_t frame_start_master, uint8_t frame_time_valid);
-@@ -346,6 +351,20 @@ void RtlAudioSetFastForward(bool active);
+@@ -70,6 +75,12 @@ void rtl_accumulate_apu_catchup(void);
+ /* Caller holds RtlApuLock. Before the first frame, retain bootstrap synthetic
+  * pacing; afterward synchronize reads to the authoritative guest timestamp. */
+ void rtl_sync_apu_to_cpu_locked(void);
++/* The CPU read `value` from `port` in an instruction that started at `start`,
++ * `lead` clocks into it, and reads it again every `round` clocks until it
++ * changes. Runs the SPC ahead and returns how many of the next `rounds` reads
++ * still get `value`; the CPU must then be moved on by exactly those rounds. */
++unsigned RtlApuPollAhead(uint16 port, uint8 value, uint64_t start, uint32_t lead,
++                         uint32_t round, unsigned rounds);
+ 
+ #ifdef SNES_COSIM
+ // Co-sim shared APU clock (SNES_COSIM_APU_SHARED=1, dev-only): pace the SPC
+@@ -346,6 +357,20 @@ void RtlAudioSetFastForward(bool active);
   * and leave guest clocks and queued PCM untouched. Recursive calls, turbo, and
   * speculative frames bypass it. Registration must not race producer calls. */
  void RtlAudioSetProducerWait(void (*wait_for_consumer)(void));
@@ -260,7 +321,7 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..09809c1 100644
+index 1c3b3fa..f66bf06 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
@@ -503,7 +564,33 @@ index 1c3b3fa..09809c1 100644
    SDL_LockMutex(g_audio_mutex);
    ++g_apu_lock_depth;
  }
-@@ -3305,7 +3486,13 @@ static void SDLCALL AudioStreamCallback(
+@@ -3231,13 +3412,25 @@ void RtlApuUnlock(void) {
+ 
+ static void HostWaitForAudioProducer(void) {
+   if (!g_audio_producer_active || !g_snes || !g_snes->apu) return;
++  /* This runs after every access to the sound chip. Only new samples fill the
++   * queue, so with room at the last look a few more need no other. A state
++   * load can move both ends. */
++  static bool room;
++  static uint32_t room_write, room_read;
++  if (room && g_snes->apu->dsp->sampleWrite - room_write < 32u &&
++      g_snes->apu->dsp->sampleRead - room_read < 0x80000000u) return;
++  room = false;
+   uint32_t start = (uint32_t)SDL_GetTicks();
+   for (;;) {
+     RtlApuLock();
+     uint32_t queued = RtlAudioQueuedNatives();
+     uint32_t read = g_snes->apu->dsp->sampleRead;
++    uint32_t write = g_snes->apu->dsp->sampleWrite;
+     RtlApuUnlock();
+     if (queued <= HOST_AUDIO_HIGH_WATER) {
++      room = true;
++      room_write = write;
++      room_read = read;
+       g_audio_consumer_stalled = false;
+       return;
+     }
+@@ -3305,7 +3498,13 @@ static void SDLCALL AudioStreamCallback(
  #else
  static void SDLCALL AudioCallback(void *userdata, Uint8 *stream, int len) {
    (void)userdata;
@@ -517,7 +604,7 @@ index 1c3b3fa..09809c1 100644
  }
  #endif
  
-@@ -3419,21 +3606,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
+@@ -3419,21 +3618,7 @@ static void SdlRenderer_GetOutputSize(int *width, int *height) {
    }
  }
  
@@ -540,7 +627,7 @@ index 1c3b3fa..09809c1 100644
    SnesDisplayViewport viewport;
    SnesDisplayAspect_ComputeViewport(width / g_present_horizontal_scale, height, output_width, output_height,
                                      SnesDisplayAspect_Clamp(g_config.display_aspect),
-@@ -3450,6 +3623,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
+@@ -3450,6 +3635,24 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
    g_sdl_present_rect.h = viewport.height;
    g_sdl_renderer_rect.w = width;
    g_sdl_renderer_rect.h = height;
@@ -565,7 +652,7 @@ index 1c3b3fa..09809c1 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3874,460 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3886,460 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -1026,7 +1113,7 @@ index 1c3b3fa..09809c1 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4336,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4348,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -1034,7 +1121,7 @@ index 1c3b3fa..09809c1 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5575,6 +6221,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5575,6 +6233,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
  
    g_audio_mutex = SDL_CreateMutex();
    if (!g_audio_mutex) Die("No mutex");
@@ -1044,7 +1131,7 @@ index 1c3b3fa..09809c1 100644
  
    if (game->create_spc_player) {
      g_spc_player = game->create_spc_player();
-@@ -5783,6 +6432,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5783,6 +6444,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
    HostObserve(SNES_HOST_SESSION,0,MonotonicSeconds(),0,-1,-1,NULL);
    double observation_iteration=0, observation_cpu=-1;
    while (running && !HeadlessCapture_Failed()) {
@@ -1054,7 +1141,7 @@ index 1c3b3fa..09809c1 100644
      if (HostObservationEnabled()) {
        double now=MonotonicSeconds(),cpu=ThreadCpuSeconds();
        if (observation_iteration) HostObserve(SNES_HOST_ITERATION,0,now,
-@@ -5881,6 +6533,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5881,6 +6545,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -1064,7 +1151,7 @@ index 1c3b3fa..09809c1 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6583,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6595,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }
@@ -1078,7 +1165,7 @@ index 1c3b3fa..09809c1 100644
      if (!running)
        break;
  #if SNESRECOMP_TRACE
-@@ -6587,6 +7249,16 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -6587,6 +7261,16 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
      superfx_set_host_cost_clock(g_snes && g_snes->cart ? g_snes->cart->superfx : NULL, NULL, 0);
  #endif
    }
@@ -1126,8 +1213,98 @@ index d286324..2765c5c 100644
    void (*prepare_frame)(int drawable_w, int drawable_h, int *frame_w, int *frame_h);
    /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's
     * 256-wide ARGB output, pitch 256*4. */
+diff --git a/runner/src/snes/apu.c b/runner/src/snes/apu.c
+index f8cabab..14d4f8a 100644
+--- a/runner/src/snes/apu.c
++++ b/runner/src/snes/apu.c
+@@ -341,6 +341,21 @@ bool apu_runThroughCycle(Apu* apu, uint64_t last, uint32_t max_cycles) {
+   return done;
+ }
+ 
++bool apu_runUntilPortChange(Apu* apu, uint8_t port, uint8_t value, uint64_t last, uint64_t *seen) {
++  apu->pollPort = port & 3;
++  apu->pollValue = value;
++  apu->pollActive = true;
++  apu_runThroughCycle(apu, last, 1u << 22);
++  apu->pollActive = false;
++  if (apu->outPorts[port & 3] == value) return false;
++  /* As apu_holdOpcode judges the opcode, before it runs. */
++  int c = apu->portAccess;
++  if (c >= apu->spc->cyclesUsed) c = apu->spc->cyclesUsed - 1;
++  c += s_read_bias > s_write_bias ? s_read_bias : s_write_bias;
++  *seen = apu->portClock + (uint64_t)(c > 0 ? c : 0);
++  return true;
++}
++
+ bool apu_waitForTransferReady(Apu* apu, uint8_t request_port,
+                               uint8_t request_value, uint32_t max_cycles) {
+   for (;;) {
+@@ -429,6 +444,7 @@ void apu_cycle(Apu* apu) {
+     if (apu->spc->pc > g_spc_pc_max_seen) g_spc_pc_max_seen = apu->spc->pc;
+ #endif
+     apu->cpuCyclesLeft = spc_runOpcode(apu->spc);
++    if (apu->pollActive && apu->outPorts[apu->pollPort] != apu->pollValue) { apu->held = true; return; }
+   }
+   apu->cpuCyclesLeft--;
+ 
+@@ -513,6 +529,7 @@ uint8_t apu_cpuRead(Apu* apu, uint16_t adr) {
+         if (at > (int64_t)apu->portClock) apu_drainPortQueueTo(apu, (uint64_t)at);
+       }
+       uint8_t v = apu->inPorts[adr - 0xf4];
++      apu->portAccess = apu->spc->accessCycle;
+       apu_portLog(apu, 'R', v, adr - 0xf4u);
+       audio_trace_on_spc_port_read((uint8_t)(adr - 0xf4), v);
+ #if defined(SNESRECOMP_TRACE) && SNESRECOMP_TRACE
+@@ -625,6 +642,7 @@ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val) {
+     case 0xf5:
+     case 0xf6:
+     case 0xf7: {
++      apu->portAccess = apu->spc->accessCycle;
+       apu_portLog(apu, 'W', val, adr - 0xf4u);
+       audio_trace_on_spc_port_write((uint8_t)(adr - 0xf4), val);
+       apu->outPorts[adr - 0xf4] = val;
+diff --git a/runner/src/snes/apu.h b/runner/src/snes/apu.h
+index 2400f14..11af444 100644
+--- a/runner/src/snes/apu.h
++++ b/runner/src/snes/apu.h
+@@ -73,6 +73,11 @@ struct Apu {
+   /* The same for the per-clock S-DSP (dsp_clock.c), stepped to the cycle of
+    * an S-SMP access to $F3 or audio RAM. */
+   uint8_t dspAhead;
++  /* apu_runUntilPortChange: stop once outPorts[pollPort] is not pollValue.
++   * portAccess is the cycle of the last port access of the latest opcode that
++   * made one. Host state, not serialized. */
++  bool pollActive;
++  uint8_t pollPort, pollValue, portAccess;
+ };
+ 
+ /*
+@@ -111,6 +116,11 @@ void apu_cycle(Apu* apu);
+ /* Advance one bounded job. The build selects scalar clocks or native event
+  * spans; both preserve port order, SPC/timer state and DSP sample edges. */
+ void apu_runCycles(Apu* apu, uint32_t clocks);
++/* apu_runThroughCycle for a CPU that only reads `port` until it changes from
++ * `value`. False if it did not by `last`. Otherwise the SPC stops at the start
++ * of the opcode that changed it, and *seen is the first clock a CPU access can
++ * be synced through that lets this opcode run. Caller holds RtlApuLock. */
++bool apu_runUntilPortChange(Apu* apu, uint8_t port, uint8_t value, uint64_t last, uint64_t *seen);
+ const char *apu_time_implementation(void);
+ uint8_t apu_cpuRead(Apu* apu, uint16_t adr);
+ void apu_cpuWrite(Apu* apu, uint16_t adr, uint8_t val);
+diff --git a/runner/src/snes/apu_native.inc b/runner/src/snes/apu_native.inc
+index ff34514..6e87ed7 100644
+--- a/runner/src/snes/apu_native.inc
++++ b/runner/src/snes/apu_native.inc
+@@ -50,6 +50,7 @@ static void apu_runCycles_native(Apu *apu, uint32_t clocks) {
+         g_spc_pc_max_seen = apu->spc->pc;
+ #endif
+       apu->cpuCyclesLeft = spc_runOpcode(apu->spc);
++      if (apu->pollActive && apu->outPorts[apu->pollPort] != apu->pollValue) { apu->held = true; return; }
+     }
+     const bool per_clock = dsp_usesClock(apu->dsp);
+     uint32_t span = apu->cpuCyclesLeft;
 diff --git a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
-index 61f5a36..4aafb23 100644
+index 61f5a36..df3cb89 100644
 --- a/runner/src/snes/interp_bridge.c
 +++ b/runner/src/snes/interp_bridge.c
 @@ -3,6 +3,7 @@
@@ -1358,7 +1535,50 @@ index 61f5a36..4aafb23 100644
      cpu_guest_write16(cpu, (uint8)((adrl >> 16) & 0xFF), (uint16)(adrl & 0xFFFF), val);
      /* Re-sync SPC after port write so it can see the new data (same as
       * bridge_bus_write byte path). */
-@@ -1181,6 +1276,10 @@ static void bridge_aot_instruction_boundary(CpuState *cpu) {
+@@ -823,8 +918,18 @@ static bool bridge_bus_write_word(void *mem, uint32_t adrl, uint32_t adrh,
+  * its deadline check and _end once its body is done. It never opens the window
+  * for a word access whose high byte crosses $xx:FFFF (region_pacing.mmio_guards
+  * hands that to the interpreter), so the high byte here stays in the bank. */
++/* The latest byte read of an APU port by compiled code (bridge_port_wait). */
++static struct { uint64_t start; uint32_t lead; uint16_t port; uint8_t value, valid; } s_port_poll;
+ static uint8 bridge_aot_io_read8(CpuState *cpu, uint8 bank, uint16 addr) {
+-    return bridge_bus_read(cpu, (uint32_t)bank << 16 | addr);
++    const uint8 value = bridge_bus_read(cpu, (uint32_t)bank << 16 | addr);
++    if (addr >= 0x2140 && addr < 0x2180 && bridge_is_apu_port((uint32_t)bank << 16 | addr)) {
++        s_port_poll.start = cpu->master_cycles;
++        s_port_poll.lead = s_access_lead_lo;
++        s_port_poll.port = addr;
++        s_port_poll.value = value;
++        s_port_poll.valid = 1;
++    }
++    return value;
+ }
+ static uint16 bridge_aot_io_read16(CpuState *cpu, uint8 bank, uint16 addr) {
+     const uint32_t lo = (uint32_t)bank << 16 | addr, hi = (uint32_t)bank << 16 | (uint16_t)(addr + 1);
+@@ -873,6 +978,7 @@ int interp_bridge_aot_io_begin(CpuState *cpu, uint32_t fetch, unsigned fetch_byt
+     s_access_adr = 0;
+     s_interp_bus_timing_active = 1;
+     s_aot_io_fetch = fetch;
++    s_port_poll.valid = 0;
+     g_cpu_aot_io_deferred = 0;
+     g_cpu_aot_io = &s_aot_io_bus;
+     return 1;
+@@ -882,12 +988,14 @@ int interp_bridge_aot_io_begin(CpuState *cpu, uint32_t fetch, unsigned fetch_byt
+  * internal precharge, the dynamic cycles) plus the data transfers made on the
+  * bus, charged as compiled code charges, then synced as an interpreted opcode
+  * leaves the machine. */
++static void bridge_port_wait(CpuState *cpu);
+ void interp_bridge_aot_io_end(CpuState *cpu) {
+     s_interp_bus_timing_active = 0;
+     s_access_adr = 0;
+     g_cpu_aot_io = NULL;
+     g_interp_apu_driving = s_aot_io_apu_driving;
+     cpu_add_aot_master_cycles(cpu, g_cpu_aot_io_deferred + (s_interp_bus_master - s_aot_io_fetch));
++    if (s_port_poll.valid) bridge_port_wait(cpu);
+ }
+ 
+ #ifdef SNESRECOMP_APU_PORT_DIAG_TEST
+@@ -1181,6 +1289,10 @@ static void bridge_aot_instruction_boundary(CpuState *cpu) {
   * check is snes_next_beam_point, not the exact snes_next_beam_stall: it runs
   * at every compiled instruction, and a walk that charges nothing is harmless. */
  static void bridge_aot_boundary_hook(CpuState *cpu) {
@@ -1369,7 +1589,7 @@ index 61f5a36..4aafb23 100644
      if (g_snes && cpu->master_cycles >= snes_next_beam_point(g_snes))
          snes_sync_master_clock(g_snes, cpu->master_cycles);
      bridge_aot_instruction_boundary(cpu);
-@@ -1633,6 +1732,7 @@ void interp_bridge_set_master_deadline(uint64_t master_clock) {
+@@ -1633,6 +1745,7 @@ void interp_bridge_set_master_deadline(uint64_t master_clock) {
      s_lle_master_deadline = master_clock;
  }
  void interp_bridge_set_irq_deadline(uint64_t (*next_latch)(void)) {
@@ -1377,7 +1597,7 @@ index 61f5a36..4aafb23 100644
      s_irq_next_latch = next_latch;
      s_aot_boundary_marked = 0;
  }
-@@ -1915,7 +2015,11 @@ void cpu_aot_insn_begin(const CpuState *cpu, uint32_t pc16) {
+@@ -1915,7 +2028,11 @@ void cpu_aot_insn_begin(const CpuState *cpu, uint32_t pc16) {
              (unsigned)pc24, (unsigned long long)cpu->master_cycles);
  }
  
@@ -1389,7 +1609,7 @@ index 61f5a36..4aafb23 100644
      /* SNESRECOMP_DEADLINE_DIAG=1: report why the bound is not firing.
       *
       * Every generated block polls this, so a host that arms a deadline and
-@@ -1960,6 +2064,15 @@ int interp_bridge_lle_master_deadline_reached(const CpuState *cpu) {
+@@ -1960,6 +2077,15 @@ int interp_bridge_lle_master_deadline_reached(const CpuState *cpu) {
                      (unsigned)cpu->m_flag, (unsigned)cpu->x_flag);
          }
      }
@@ -1405,7 +1625,7 @@ index 61f5a36..4aafb23 100644
      return reached;
  }
  
-@@ -2554,6 +2667,21 @@ static uint64_t idle_beam_event(const Snes *snes) {
+@@ -2554,6 +2680,62 @@ static uint64_t idle_beam_event(const Snes *snes) {
      return bound;
  }
  
@@ -1424,10 +1644,51 @@ index 61f5a36..4aafb23 100644
 +    return bound;
 +}
 +
++/* A sound upload waits for the SPC's answer to every byte in CMP $214x / BNE to
++ * that CMP, thousands of times a frame. The CMP at s_aot_insn has just missed.
++ * Nothing else happens before the next event of the beam, so run the SPC to
++ * where the answer changes and charge the rounds that would not have seen it.
++ * The round that sees it runs as usual. SNESRECOMP_PORT_WAIT=0 turns it off. */
++static void bridge_port_wait(CpuState *cpu) {
++#if !SNESRECOMP_TRACE && !SNESRECOMP_REVERSE_DEBUG && !defined(SNES_COSIM)
++    extern CpuState g_cpu;
++    extern uint64_t g_refresh_charged_upto;
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("SNESRECOMP_PORT_WAIT"); on = !(e && e[0] == '0'); }
++    s_port_poll.valid = 0;
++    if (!on || cpu != &g_cpu || cpu->_flag_Z || !cpu->m_flag || cpu->emulation || g_cpu_dma_pending ||
++        g_interp_bridge_pc_hook || s_pre_opcode_hook_count || !g_snes || g_snes->inIrq ||
++        !bridge_plain_cart(g_snes->cart) || !snes_refresh_at_beam()) return;
++    const uint32_t pc = s_aot_insn.pc24;
++    const uint64_t now = cpu->master_cycles, start = s_port_poll.start;
++    if (s_aot_insn.cpu != cpu || s_aot_insn.start != start || (pc & 0xFFFFu) < 0x8000u || (pc & 0xFFFFu) > 0xFFFAu) return;
++    const uint8_t code[5] = {0xCD, (uint8_t)s_port_poll.port, (uint8_t)(s_port_poll.port >> 8), 0xD0, 0xFB};
++    for (unsigned i = 0; i < 5; i++) {
++        uint8_t byte;
++        if (!bridge_code_byte(pc + i, &byte) || byte != code[i]) return;
++    }
++    /* CMP: three fetches and the port. BNE: two fetches and a cycle for the jump. */
++    const unsigned speed = bridge_region_speed(pc);
++    const unsigned round = 5u * speed + 12u;
++    if (now - start != 3u * speed + 6u || g_refresh_charged_upto > start) return;
++    uint64_t until = beam_quiet_until(g_snes, snes_next_refresh(g_snes, g_refresh_charged_upto));
++    if (s_lle_master_deadline && s_lle_master_deadline < until) until = s_lle_master_deadline;
++    if (until <= now + round) return;
++    const unsigned same = RtlApuPollAhead(s_port_poll.port, s_port_poll.value, start, s_port_poll.lead,
++                                          round, (unsigned)((until - 1u - now) / round));
++    cpu->cycles += 7u * same;
++    cpu->master_cycles += (uint64_t)same * round;
++    cpu->coprocessor_master_cycles += (uint64_t)same * round;
++    s_aot_insn.start += (uint64_t)same * round;
++#else
++    (void)cpu;
++#endif
++}
++
  /* A frameless entry (see _interp_run_core) enters with the dispatch ABI
   * (hrv 0) at entry_s = S - 1, so no generated RTS/RTL takes it for a host
   * return and nothing samples a frame from the stack. An RTS/RTL that pops the
-@@ -2602,7 +2730,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -2602,7 +2784,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
      in.brkHookEnabled = true;
      g_snes_dma_edge_hook = bridge_dma_edge;
      g_snes_hdma_edge_hook = bridge_hdma_edge;
@@ -1437,7 +1698,7 @@ index 61f5a36..4aafb23 100644
  
      sync_cpu_to_interp(cpu, &in);
      in.k  = (uint8)((entry_pc24 >> 16) & 0xFF);
-@@ -2653,14 +2782,17 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -2653,14 +2836,17 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
      uint8_t edge_op = 0;
      interp_edge_note(0, entry_pc24, INTERP_EDGE_ENTRY, 0, (uint16_t)cpu->S);
  
@@ -1458,7 +1719,7 @@ index 61f5a36..4aafb23 100644
          unsigned repeats, idle_repeats;
      } QuiescentState;
      QuiescentState qring[64];
-@@ -2706,6 +2838,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -2706,6 +2892,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
      unsigned poll_head_next = 0;
  
      const long step_cap = interp_step_cap();
@@ -1471,7 +1732,7 @@ index 61f5a36..4aafb23 100644
      long steps = 0;
      /* Host-root exits apply only in the root's own frame: a JSR/JSL/BRK/COP
       * the root executes opens a call that lasts until S is back where it was
-@@ -2766,7 +2904,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -2766,7 +2958,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
           * after a compiled body samples the deadline and IRQs 40 master
           * clocks early per owed line. A no-op when the previous step was
           * interpreted. */
@@ -1480,7 +1741,7 @@ index 61f5a36..4aafb23 100644
  #ifdef SNESRECOMP_INTERP_PROFILE
          g_interp_total_steps++;
          interp_hist_init();
-@@ -2867,7 +3005,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -2867,7 +3059,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
           * the wait; it executes the LDA $00D9 / BEQ loop with the same master
           * timing and IRQ/deadline sampling, but avoids the full interpreter bus
           * dispatch overhead in the battle vIRQ case. */
@@ -1489,7 +1750,7 @@ index 61f5a36..4aafb23 100644
              !s_interp_bus_timing_active && in.mf && !in.e && !in.dp &&
              in.k == 0xC0u && (in.pc == 0x84B2u || in.pc == 0x84B4u) &&
              g_snes->vIrqEnabled && g_snes->vTimer == 216u) {
-@@ -3004,6 +3142,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3004,6 +3196,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                || pc_before == 0xC20B82u || pc_before == 0xC20B87u
                || pc_before == 0xC0849Eu || pc_before == 0xC084A1u
                || pc_before == 0xC084A3u || pc_before == 0xC084A6u))) {
@@ -1497,7 +1758,7 @@ index 61f5a36..4aafb23 100644
              static int s_vff_ok = -1;
              static int s_vff_log = -1;
              if (s_vff_ok < 0) {
-@@ -3124,11 +3263,9 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3124,11 +3317,9 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          }
          if (auto_quiescent) {
              QuiescentState now;
@@ -1512,7 +1773,7 @@ index 61f5a36..4aafb23 100644
              now.write_epoch=g_interp_bridge_write_epoch; now.step=steps;
              now.continuous_read_epoch=s_interp_continuous_read_epoch;
              now.idle_live_epoch=s_interp_idle_live_epoch;
-@@ -3137,29 +3274,17 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3137,29 +3328,17 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
              unsigned qb;
              {
                  const uint64_t k = 0x9E3779B97F4A7C15ull;
@@ -1547,7 +1808,7 @@ index 61f5a36..4aafb23 100644
                        old->write_epoch==now.write_epoch))
                      continue;
                  /* A declared idle poll's cycle: same state, no write, no
-@@ -3173,14 +3298,18 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3173,14 +3352,18 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                      idle_seen = 1;
                      now.idle_repeats=old->idle_repeats+1;
                      if (now.idle_repeats>=2 && s_lle_master_deadline &&
@@ -1569,7 +1830,7 @@ index 61f5a36..4aafb23 100644
                              /* Every step of the cycle ran its opcode here, at
                               * the cost recorded for it. */
                              ran &= idle_cost[(first + j) & 63].step == first + j;
-@@ -3188,7 +3317,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3188,7 +3371,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                          /* Equal endpoint flags do not prove I stayed set:
                           * SEI / poll / CLI can recur at a masked phase while
                           * an armed timer is observable elsewhere in the cycle. */
@@ -1578,7 +1839,7 @@ index 61f5a36..4aafb23 100644
                              (g_snes->hIrqEnabled || g_snes->vIrqEnabled))) {
                              const int apu_pending =
                                  rtl_apu_extended_frame_timing() ||
-@@ -3196,23 +3325,71 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3196,23 +3379,71 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                                      rtl_apu_frame_timeline_active(),
                                      cart_has_sa1(g_snes->cart), false);
                              const QuiescentState *at = &qring[first & 63];
@@ -1651,7 +1912,7 @@ index 61f5a36..4aafb23 100644
                                      cpu->coprocessor_master_cycles = cpu->master_cycles;
                                      snes_sync_master_clock(g_snes, cpu->master_cycles);
                                      beam_event = idle_beam_event(g_snes);
-@@ -3226,12 +3403,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3226,12 +3457,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                                      }
                                  }
                              }
@@ -1665,7 +1926,7 @@ index 61f5a36..4aafb23 100644
                              cpu->coprocessor_master_cycles = cpu->master_cycles;
                              snes_sync_master_clock(g_snes, cpu->master_cycles);
                              if (g_snes->cart)
-@@ -3240,7 +3412,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3240,7 +3466,8 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                                  steps = step_cap;
                                  goto idle_replay_step_cap;
                              }
@@ -1675,7 +1936,7 @@ index 61f5a36..4aafb23 100644
                              sync_interp_to_cpu(&in, cpu);
                              bridge_apu_flush(cpu);
                              return 1;
-@@ -3284,6 +3457,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3284,6 +3511,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
              qring[steps & 63]=now;
              idle_cost[steps & 63].step = -1;   /* until its opcode's cost is in */
          }
@@ -1683,7 +1944,7 @@ index 61f5a36..4aafb23 100644
          if (s_pre_opcode_hook_count > 0) {
              const uint32_t key = pc_before & 0x7FFFFFu;
              bool redirected = false;
-@@ -3929,6 +4103,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3929,6 +4157,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
              cpu->master_cycles += _master;
              if (irq_poll_sees_old_i(op))
                  interp_bridge_irq_poll_sampled(cpu, i_before);
@@ -1696,7 +1957,7 @@ index 61f5a36..4aafb23 100644
              /* DRAM refresh tax — shared watermark with the AOT tier's
               * WatchdogCheck charge; see common_cpu_infra.c. */
              snes_refresh_charge();
-@@ -3936,6 +4116,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -3936,6 +4170,12 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
              if (g_snes) snes_sync_master_clock(g_snes, cpu->master_cycles);
              if (g_snes && g_snes->cart)
                  cart_sync_coprocessors(g_snes->cart, cpu->master_cycles);
@@ -1709,7 +1970,7 @@ index 61f5a36..4aafb23 100644
  #ifdef SNES_COSIM
              /* Shared APU clock (common_rtl.h): the guest-time advance is a
               * per-side clock (master-cycle accounting differs between the
-@@ -4089,6 +4275,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
+@@ -4089,6 +4329,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                   * +2 leak. frame: JSL(0x22)=3, JSR/JSR(abs,X)=2.
                   * A compiled resume joins here with the frame's own size. */
                aot_bounce:;
@@ -1717,7 +1978,7 @@ index 61f5a36..4aafb23 100644
                  const uint8_t _fs = resume_fn ? resume_hrv : (op == 0x22) ? 3 : 2;
                  uint16_t _sp_pre = in.sp;
                  /* Compiled body paces its own APU (RtlApuRead/Write); un-suppress
-@@ -4565,11 +4752,13 @@ static int interp_bridge_run_ex2(CpuState *cpu, uint32_t entry_pc24,
+@@ -4565,11 +4806,13 @@ static int interp_bridge_run_ex2(CpuState *cpu, uint32_t entry_pc24,
      const char *_scope_name = interp_scope_name(entry_pc24);
      g_last_recomp_func = _scope_name;
      RecompStackPushInterpreter(_scope_name);
