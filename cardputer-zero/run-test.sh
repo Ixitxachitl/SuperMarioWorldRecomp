@@ -74,7 +74,9 @@ if [ ! -s timing.csv ]; then
     grep -v '^{"snesrecomp' run.log | tail -n 25
     exit 1
 fi
-grep -E '^Renderer:|^Display:|^HDMI|^Slowdown|SDL init ok' run.log
+screen_errors="$(grep -ciE 'eglSwapBuffers failed|could not (queue pageflip|set videomode|lock front)' run.log)"
+[ "$screen_errors" = 0 ] || echo "The screen refused $screen_errors pictures"
+grep -E '^Renderer:|^Panel:|^Display:|^HDMI|^Slowdown|SDL init ok' run.log
 sed -n 's/^Sound:.*"underrun_events":\([0-9]*\).*"stretch_frames":\([0-9]*\).*"recoveries":\([0-9]*\).*/Sound: ran dry \1 times, \2 samples stretched, \3 restarts/p' run.log
 sed -n 's/.*"processor":"S-CPU".*"native_percent":\([0-9.]*\),"interpreted_percent":\([0-9.]*\),"idle_percent":\([0-9.]*\).*/Game code: \1% converted, \2% interpreted, \3% waiting/p' run.log
 awk -F, '

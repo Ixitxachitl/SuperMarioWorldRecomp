@@ -12,6 +12,7 @@
 #include "smw_renderer.h"
 #include "smw_replay.h"
 #if SNESRECOMP_PRESENT_THREAD
+#include "panel_screen.h"
 #include "second_screen.h"
 #endif
 #include "smw_spc_player.h"
@@ -216,6 +217,7 @@ int main(int argc,char **argv) {
     .prepare_frame=prepare,.begin_sim_frame=begin_raster,.end_sim_frame=end_raster,
 #if SNESRECOMP_PRESENT_THREAD
     .detach_frame=detach,.draw_detached=SmwRendererDrawDetached,
+    .screen_open=PanelScreenOpen,.screen_show=PanelScreenShow,.screen_close=PanelScreenClose,
     .picture_finished=SecondScreenPicture,.key_pressed=SecondScreenKey,
 #endif
     .draw_frame=draw,.presentation_hz=presentation,.window_base_width=base_width,.compute_viewport=viewport,

@@ -5,6 +5,7 @@
 #include "beam_frame_driver.h"
 #include "common_cpu_infra.h"
 #include "common_rtl.h"
+#include "panel_screen.h"
 #include "second_screen.h"
 #include "profile.h"
 #include "snes/interp_bridge.h"
@@ -66,6 +67,7 @@ int main(int argc, char **argv) {
     .env_prefix = "SMW",
     .sram_path = "saves/save.srm",
     .rewind_settings = 1,
+    .screen_open = PanelScreenOpen, .screen_show = PanelScreenShow, .screen_close = PanelScreenClose,
     .picture_finished = SecondScreenPicture, .key_pressed = SecondScreenKey,
     .after_run_frame = after,
     .raster_deferred = 1, .detach_frame = detach, .draw_detached = draw_detached, .draw_frame = draw,

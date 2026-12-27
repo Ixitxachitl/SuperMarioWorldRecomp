@@ -70,7 +70,7 @@ def scaffold(project, image, name):
         (project / folder).mkdir(parents=True, exist_ok=True)
     for file in ('CMakeLists.txt', 'src/main.c', 'src/profile.c', 'src/profile.h', 'recomp/generate.toml'):
         shutil.copyfile(HERE / file, project / file)
-    for file in ('src/second_screen.c', 'src/second_screen.h'):
+    for file in ('src/second_screen.c', 'src/second_screen.h', 'src/panel_screen.c', 'src/panel_screen.h'):
         shutil.copyfile(ROOT / file, project / file)
     shutil.copyfile(ROOT / 'recomp/launcher/boxart.tga', project / 'cover.tga')
     shutil.copyfile(ROOT / 'config.ini', project / 'config.ini')

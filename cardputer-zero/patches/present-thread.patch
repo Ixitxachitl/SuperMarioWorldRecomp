@@ -260,7 +260,7 @@ index a5bd6c5..5b4b8f3 100644
    uint8 fullscreen;
    uint8 window_scale;
 diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
-index 1c3b3fa..fb03176 100644
+index 1c3b3fa..09809c1 100644
 --- a/runner/src/desktop/host_main.c
 +++ b/runner/src/desktop/host_main.c
 @@ -209,6 +209,9 @@ static void UnseatRawJoystick(GamepadInfo *gi);
@@ -565,7 +565,7 @@ index 1c3b3fa..fb03176 100644
    HostProfileToken lock_start=ProfileStart();
    if (!snesrecomp_sdl_lock_texture(g_texture, &g_sdl_renderer_rect,
                                     (void **)pixels, pitch)) {
-@@ -3683,6 +3874,455 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
+@@ -3683,6 +3874,460 @@ static void HostObserve(SnesHostObservationKind kind,unsigned phase,
    g_game->host_observation(&o);
  }
  
@@ -800,9 +800,12 @@ index 1c3b3fa..fb03176 100644
 +  SDL_Texture *texture = NULL;
 +  SDL_Point texture_size = {0, 0};
 +  int width = 0, height = 0;
-+  SDL_Renderer *renderer = snesrecomp_sdl_create_renderer(
++  const bool direct = g_game->screen_open && g_game->screen_open(&width, &height);
++  SDL_Renderer *renderer = direct ? NULL : snesrecomp_sdl_create_renderer(
 +      window, g_config.output_method == kOutputMethod_SDLSoftware, VSyncInterval());
-+  if (!renderer || !snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
++  if (direct)
++    printf("Renderer: none, on its own thread, %dx%d\n", width, height);
++  else if (!renderer || !snesrecomp_sdl_get_render_output_size(renderer, &width, &height))
 +    printf("Failed to create renderer: %s\n", SDL_GetError());
 +  else
 +    printf("Renderer: %s, on its own thread, %dx%d\n",
@@ -810,7 +813,7 @@ index 1c3b3fa..fb03176 100644
 +  SDL_LockMutex(g_presenter.mutex);
 +  g_presenter.output_width = width;
 +  g_presenter.output_height = height;
-+  g_presenter.failed = !renderer || width <= 0 || height <= 0;
++  g_presenter.failed = (!renderer && !direct) || width <= 0 || height <= 0;
 +  g_presenter.ready = true;
 +  SDL_CondSignal(g_presenter.started);
 +  while (!g_presenter.failed) {
@@ -823,11 +826,12 @@ index 1c3b3fa..fb03176 100644
 +    g_presenter.finished_fresh = false;
 +    SDL_UnlockMutex(g_presenter.mutex);
 +    double start = MonotonicSeconds();
-+    bool shown = PresentThread_Show(renderer, &texture, &texture_size,
-+                                    &g_presenter.pictures[picture]);
++    const PresentPicture *next = &g_presenter.pictures[picture];
++    bool shown = direct ? g_game->screen_show(next->screen, next->screen_width, next->screen_height)
++                        : PresentThread_Show(renderer, &texture, &texture_size, next);
 +    double elapsed = MonotonicSeconds() - start;
 +    /* Keep the last good size while a window has none. */
-+    const bool sized = snesrecomp_sdl_get_render_output_size(renderer, &width, &height) &&
++    const bool sized = !direct && snesrecomp_sdl_get_render_output_size(renderer, &width, &height) &&
 +                       width > 0 && height > 0;
 +    SDL_LockMutex(g_presenter.mutex);
 +    if (sized) {
@@ -840,6 +844,7 @@ index 1c3b3fa..fb03176 100644
 +  SDL_UnlockMutex(g_presenter.mutex);
 +  if (texture) SDL_DestroyTexture(texture);
 +  if (renderer) SDL_DestroyRenderer(renderer);
++  if (direct) g_game->screen_close();
 +  /* The window may keep a GL context of its own; the game thread frees it. */
 +  if (SDL_GL_GetCurrentContext()) SDL_GL_MakeCurrent(window, NULL);
 +  return 0;
@@ -1021,7 +1026,7 @@ index 1c3b3fa..fb03176 100644
  static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_Init,
    &SdlRenderer_Destroy,
-@@ -3691,6 +4331,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
+@@ -3691,6 +4336,7 @@ static const struct RendererFuncs kSdlRendererFuncs = {
    &SdlRenderer_EndDraw,
    &SdlRenderer_Reconfigure,
  };
@@ -1029,7 +1034,7 @@ index 1c3b3fa..fb03176 100644
  
  void MkDir(const char *s) {
  #if defined(_WIN32)
-@@ -5575,6 +6216,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5575,6 +6221,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
  
    g_audio_mutex = SDL_CreateMutex();
    if (!g_audio_mutex) Die("No mutex");
@@ -1039,7 +1044,7 @@ index 1c3b3fa..fb03176 100644
  
    if (game->create_spc_player) {
      g_spc_player = game->create_spc_player();
-@@ -5783,6 +6427,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5783,6 +6432,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
    HostObserve(SNES_HOST_SESSION,0,MonotonicSeconds(),0,-1,-1,NULL);
    double observation_iteration=0, observation_cpu=-1;
    while (running && !HeadlessCapture_Failed()) {
@@ -1049,7 +1054,7 @@ index 1c3b3fa..fb03176 100644
      if (HostObservationEnabled()) {
        double now=MonotonicSeconds(),cpu=ThreadCpuSeconds();
        if (observation_iteration) HostObserve(SNES_HOST_ITERATION,0,now,
-@@ -5881,6 +6528,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5881,6 +6533,9 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
        if (HandleDeviceEvent(&event))
          continue;
        if (game->handle_event && game->handle_event(&event)) continue;
@@ -1059,7 +1064,7 @@ index 1c3b3fa..fb03176 100644
        switch (event.type) {
        case SDL_MOUSEWHEEL:
          if (SDL_GetModState() & KMOD_CTRL && event.wheel.y != 0)
-@@ -5928,6 +6578,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -5928,6 +6583,13 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
          break;
        }
      }
@@ -1073,7 +1078,7 @@ index 1c3b3fa..fb03176 100644
      if (!running)
        break;
  #if SNESRECOMP_TRACE
-@@ -6587,6 +7244,16 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
+@@ -6587,6 +7249,16 @@ static int desktop_main(const SnesDesktopHostGame *game, int argc, char **argv)
      superfx_set_host_cost_clock(g_snes && g_snes->cart ? g_snes->cart->superfx : NULL, NULL, 0);
  #endif
    }
@@ -1091,10 +1096,10 @@ index 1c3b3fa..fb03176 100644
    HeadlessCapture_Finish();
    host_report_breadcrumb("exit: %s after %u frames", exit_reason, frameCtr);
 diff --git a/runner/src/desktop/host_main.h b/runner/src/desktop/host_main.h
-index d286324..69fc02b 100644
+index d286324..2765c5c 100644
 --- a/runner/src/desktop/host_main.h
 +++ b/runner/src/desktop/host_main.h
-@@ -196,6 +196,21 @@ typedef struct SnesDesktopHostGame {
+@@ -196,6 +196,26 @@ typedef struct SnesDesktopHostGame {
    /* ── Presenter. All optional; the defaults present the PPU field as is. ── */
  
    /* Decide this frame's dimensions from the window's drawable size. */
@@ -1112,6 +1117,11 @@ index d286324..69fc02b 100644
 +  bool (*picture_finished)(const uint8_t *pixels, int width, int height,
 +                           int aspect_width, int aspect_height);
 +  bool (*key_pressed)(int sdl_key); /* Optional. True: it is not for anything else. */
++  /* Optional, all on the display thread: a screen the game drives itself.
++   * screen_open returning false leaves it to SDL. */
++  bool (*screen_open)(int *width, int *height);
++  bool (*screen_show)(const uint32_t *pixels, int width, int height);
++  void (*screen_close)(void);
 +#endif
    void (*prepare_frame)(int drawable_w, int drawable_h, int *frame_w, int *frame_h);
    /* Around the game's draw_ppu_frame (the raster). `field` is the PPU's
