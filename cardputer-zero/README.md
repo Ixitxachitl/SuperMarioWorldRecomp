@@ -13,11 +13,14 @@ list in `mods/`: widescreen and co-op, both off.
   time are the ones generated from the ROM.
 - On a real device, played in the wider view, the game runs at 98% of full speed
   including loading, with half the frames under 5.3 ms of work. The panel takes
-  about 21 ms for a picture; it showed about 38 a second. The game does not wait
-  for it.
+  about 18 ms for a picture that changes everywhere, less for a part of one. The
+  game does not wait for it.
 - The longest pauses are loading. A real SNES stops for 0.8 to 1 second there;
   this takes 0.5 to 1.6 seconds.
-- The launcher entry and a USB SNES controller work on the device.
+- The launcher entry, a USB SNES controller and a Bluetooth 8BitDo SN30 Pro work
+  on the device.
+- If another program still has the panel, as shortly after the system started,
+  the game takes it over once it is free.
 - One core runs the game. The others run the sound chip, draw the picture and
   feed the panel. `SNESRECOMP_SOUND_THREAD=0` and
   `SNESRECOMP_DRAW_ON_GAME_THREAD=1` turn the first two off for comparison.
@@ -82,6 +85,20 @@ A USB controller works without setup. The wider view shows more of a level
 instead of stretching it; the title screen and maps stay in their own shape. It
 also keeps more enemies busy than a real console has time for, so in this view
 levels do not slow down as they would there. The other views do, like the console.
+
+Over Bluetooth, button presses can come up to 0.1 seconds late while the Wi-Fi
+saves power, as both use the same radio. To turn that off:
+
+```sh
+printf '[connection]\nwifi.powersave=2\n' | sudo tee /etc/NetworkManager/conf.d/99-wifi-powersave-off.conf
+sudo /usr/sbin/iw dev wlan0 set power_save off
+```
+
+The launcher itself only knows the keyboard. `launcher-pad/` adds controllers to
+it without changing it: copy that folder to the device and run `./install.sh`
+there. The D-pad or left stick moves, A or Start opens, B goes back. In a program
+that reads the controller itself it only watches the Home button, which closes
+the program if the launcher started it. Save in the game first.
 
 HDMI is shown by a second program, `smw-hdmi`. Full screen pauses the desktop
 and gives small pictures straight to the display hardware, which enlarges them.

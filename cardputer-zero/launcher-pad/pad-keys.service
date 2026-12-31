@@ -1,0 +1,10 @@
+[Unit]
+Description=Use a game controller in the launcher
+
+[Service]
+ExecStart=%h/.local/bin/pad-keys
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

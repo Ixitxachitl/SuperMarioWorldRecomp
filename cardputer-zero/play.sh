@@ -13,6 +13,8 @@ fi
         "DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
 } >run.log 2>&1
 
+# The buttons by their place, so that they are the same in every mode of a pad.
+export SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0
 . ./settings.sh 2>>run.log
 use_panel >>run.log 2>&1
 configure 1 2>>run.log
